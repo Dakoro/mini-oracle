@@ -13,7 +13,7 @@ enum class QuantType {
 };
 
 constexpr int QK_BLK = 32;
-constexpr int ATTN_MAX_SPLITS = 16;
+constexpr int ATTN_MAX_SPLITS = 32;
 
 inline size_t quant_bytes_per_block(QuantType q) {
     return (q == QuantType::Q4_0) ? 18 : 34;
@@ -106,8 +106,7 @@ __global__ void oracle_rmsnorm(
     }
 }
 
-// 3. GEMV (regime n1): half-warp (16 lanes), 2 rows/half-warp, 128-bit uint4 x loads,
-//    exact FP16 bit-trick Q4 unpack + __hfma2 (no I2F, 8x fewer x LSU requests)
+// 3. GEMV (regime n1): half-warp (16 lanes), adaptive 1 or 2 rows/half-warp, 128-bit uint4 x loads
 template <bool InjectBug>
 __device__ __forceinline__ __half2 dot_q4_word_h2(
     uint32_t wd, uint32_t xlo0, uint32_t xlo1, uint32_t xhi0, uint32_t xhi1, __half2 acc) {
@@ -126,7 +125,7 @@ __device__ __forceinline__ __half2 dot_q4_word_h2(
     return acc;
 }
 
-template <bool InjectBug = false>
+template <bool InjectBug = false, int RowsPerHW = 2>
 __global__ void oracle_gemv_q4(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
@@ -137,22 +136,17 @@ __global__ void oracle_gemv_q4(
     int K) {
     const int hlane = threadIdx.x & 15;
     const int hw    = threadIdx.x >> 4;
-    const int row0  = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
-    const int row1  = row0 + 1;
-    const bool v0   = (row0 < N);
-    const bool v1   = (row1 < N);
+    const int nb    = K >> 5;
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
 
-    const int nb = K >> 5;
-    const uint4*  qs0 = qs     + (size_t)row0 * nb;
-    const __half* sc0 = scales + (size_t)row0 * nb;
-    const uint4*  qs1 = qs     + (size_t)row1 * nb;
-    const __half* sc1 = scales + (size_t)row1 * nb;
-    const uint4*  x4  = reinterpret_cast<const uint4*>(x);
+    if constexpr (RowsPerHW == 1) {
+        const int row = blockIdx.x * (blockDim.x >> 4) + hw;
+        if (row >= N) return;
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+        const uint4*  qs0 = qs     + (size_t)row * nb;
+        const __half* sc0 = scales + (size_t)row * nb;
 
-    if (v0) {
+        float acc = 0.0f;
         for (int b = hlane; b < nb; b += 16) {
             uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
             uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
@@ -161,12 +155,6 @@ __global__ void oracle_gemv_q4(
 
             uint4 w0 = __ldg(&qs0[b]);
             float s0 = __half2float(__ldg(&sc0[b]));
-            uint4 w1{};
-            float s1 = 0.0f;
-            if (v1) {
-                w1 = __ldg(&qs1[b]);
-                s1 = __half2float(__ldg(&sc1[b]));
-            }
 
             __half2 a0 = __float2half2_rn(0.0f);
             a0 = dot_q4_word_h2<InjectBug>(w0.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
@@ -174,30 +162,75 @@ __global__ void oracle_gemv_q4(
             a0 = dot_q4_word_h2<InjectBug>(w0.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
             a0 = dot_q4_word_h2<InjectBug>(w0.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
             float2 f0 = __half22float2(a0);
-            acc0 = fmaf(f0.x + f0.y, s0, acc0);
+            acc = fmaf(f0.x + f0.y, s0, acc);
+        }
 
-            if (v1) {
-                __half2 a1 = __float2half2_rn(0.0f);
-                a1 = dot_q4_word_h2<InjectBug>(w1.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
-                a1 = dot_q4_word_h2<InjectBug>(w1.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
-                a1 = dot_q4_word_h2<InjectBug>(w1.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
-                a1 = dot_q4_word_h2<InjectBug>(w1.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
-                float2 f1 = __half22float2(a1);
-                acc1 = fmaf(f1.x + f1.y, s1, acc1);
+        acc = halfwarp_reduce_sum(acc);
+        if (hlane == 0) {
+            if (residual != nullptr) acc += __half2float(residual[row]);
+            y[row] = __float2half(acc);
+        }
+    } else {
+        const int row0 = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
+        const int row1 = row0 + 1;
+        const bool v0  = (row0 < N);
+        const bool v1  = (row1 < N);
+
+        const uint4*  qs0 = qs     + (size_t)row0 * nb;
+        const __half* sc0 = scales + (size_t)row0 * nb;
+        const uint4*  qs1 = qs     + (size_t)row1 * nb;
+        const __half* sc1 = scales + (size_t)row1 * nb;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        if (v0) {
+            for (int b = hlane; b < nb; b += 16) {
+                uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
+                uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
+                uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
+                uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
+
+                uint4 w0 = __ldg(&qs0[b]);
+                float s0 = __half2float(__ldg(&sc0[b]));
+                uint4 w1{};
+                float s1 = 0.0f;
+                if (v1) {
+                    w1 = __ldg(&qs1[b]);
+                    s1 = __half2float(__ldg(&sc1[b]));
+                }
+
+                __half2 a0 = __float2half2_rn(0.0f);
+                a0 = dot_q4_word_h2<InjectBug>(w0.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0.y, xl0.z, xl0.w, xh0.z, xh0.w, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
+                float2 f0 = __half22float2(a0);
+                acc0 = fmaf(f0.x + f0.y, s0, acc0);
+
+                if (v1) {
+                    __half2 a1 = __float2half2_rn(0.0f);
+                    a1 = dot_q4_word_h2<InjectBug>(w1.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
+                    float2 f1 = __half22float2(a1);
+                    acc1 = fmaf(f1.x + f1.y, s1, acc1);
+                }
             }
         }
-    }
 
-    acc0 = halfwarp_reduce_sum(acc0);
-    acc1 = halfwarp_reduce_sum(acc1);
-    if (hlane == 0) {
-        if (v0) {
-            if (residual != nullptr) acc0 += __half2float(residual[row0]);
-            y[row0] = __float2half(acc0);
-        }
-        if (v1) {
-            if (residual != nullptr) acc1 += __half2float(residual[row1]);
-            y[row1] = __float2half(acc1);
+        acc0 = halfwarp_reduce_sum(acc0);
+        acc1 = halfwarp_reduce_sum(acc1);
+        if (hlane == 0) {
+            if (v0) {
+                if (residual != nullptr) acc0 += __half2float(residual[row0]);
+                y[row0] = __float2half(acc0);
+            }
+            if (v1) {
+                if (residual != nullptr) acc1 += __half2float(residual[row1]);
+                y[row1] = __float2half(acc1);
+            }
         }
     }
 }
@@ -305,16 +338,25 @@ inline void oracle_launch_gemv(
     const __half* residual,
     __half* y,
     cudaStream_t stream) {
-    // 64 threads = 4 half-warps = 8 output rows per block (high wave count across 36..192 SMs)
     constexpr int THREADS = 64;
-    constexpr int ROWS_PER_BLK = (THREADS / 16) * 2;
-    dim3 grid((W.rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
-    dim3 block(THREADS);
     if (W.qtype == QuantType::Q4_0) {
-        oracle_gemv_q4<InjectBug><<<grid, block, 0, stream>>>(
-            static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
+        if (W.rows <= 6144) {
+            // 4 rows/block: doubles wave count on o/down (N=2560) and removes 1.07-wave tail on qkv
+            constexpr int ROWS_PER_BLK = THREADS / 16;
+            dim3 grid((W.rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
+            oracle_gemv_q4<InjectBug, 1><<<grid, dim3(THREADS), 0, stream>>>(
+                static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
+        } else {
+            // 8 rows/block: max x reuse on wide gate_up projections
+            constexpr int ROWS_PER_BLK = (THREADS / 16) * 2;
+            dim3 grid((W.rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
+            oracle_gemv_q4<InjectBug, 2><<<grid, dim3(THREADS), 0, stream>>>(
+                static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
+        }
     } else {
-        oracle_gemv_q8<InjectBug><<<grid, block, 0, stream>>>(
+        constexpr int ROWS_PER_BLK = (THREADS / 16) * 2;
+        dim3 grid((W.rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
+        oracle_gemv_q8<InjectBug><<<grid, dim3(THREADS), 0, stream>>>(
             static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
     }
 }
@@ -660,7 +702,7 @@ __global__ void oracle_rope_kv_cache(
     }
 }
 
-// 7. FlashDecoding Split-KV GQA Decode Attention (vectorized 64/128-bit KV loads + high wave count)
+// 7. Register-Resident GQA FlashDecoding Split-KV Attention
 __device__ __forceinline__ void load_vec_fp16(
     const __half* __restrict__ ptr, int lane, int E, float* out) {
     if (E == 4) {
@@ -682,6 +724,163 @@ __device__ __forceinline__ void load_vec_fp16(
         out[0] = f0.x; out[1] = f0.y;
     } else {
         for (int e = 0; e < E; ++e) out[e] = __half2float(__ldg(&ptr[lane * E + e]));
+    }
+}
+
+__global__ __launch_bounds__(128, 8)
+void oracle_attn_decode_gqa128(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float*        __restrict__ split_m,
+    float*        __restrict__ split_l,
+    float*        __restrict__ split_o,
+    __half*       __restrict__ out_direct,
+    const int*    __restrict__ d_pos,
+    int max_seq,
+    int n_heads,
+    int n_kv_heads,
+    int num_splits,
+    int q_groups) {
+    constexpr int WARPS = 4;
+    constexpr int QPW   = 4;
+    constexpr int HD    = 128;
+
+    const int lane    = threadIdx.x;
+    const int warp    = threadIdx.y;
+    const int gqa     = n_heads / n_kv_heads;
+    const int kv_head = blockIdx.x / q_groups;
+    const int q_grp   = blockIdx.x - kv_head * q_groups;
+    const int b       = blockIdx.y;
+    const int sp      = blockIdx.z;
+
+    const int kv_len = (*d_pos) + 1;
+    const int chunk  = (kv_len + num_splits - 1) / num_splits;
+    const int t0     = sp * chunk;
+    const int t1     = min(kv_len, t0 + chunk);
+
+    const __half2 h_scale = __float2half2_rn(rsqrtf(static_cast<float>(HD)));
+
+    __half2 q0[QPW], q1[QPW];
+    float o0[QPW], o1[QPW], o2[QPW], o3[QPW];
+    float m_val[QPW], l_val[QPW];
+
+    #pragma unroll
+    for (int qi = 0; qi < QPW; ++qi) {
+        int q_local = q_grp * QPW + qi;
+        if (q_local < gqa) {
+            int q_head = kv_head * gqa + q_local;
+            const __half* qp = q + ((size_t)b * n_heads + q_head) * HD;
+            uint2 qv = __ldg(reinterpret_cast<const uint2*>(qp) + lane);
+            q0[qi] = __hmul2(u32_to_h2(qv.x), h_scale);
+            q1[qi] = __hmul2(u32_to_h2(qv.y), h_scale);
+        } else {
+            q0[qi] = __float2half2_rn(0.0f);
+            q1[qi] = __float2half2_rn(0.0f);
+        }
+        o0[qi] = o1[qi] = o2[qi] = o3[qi] = 0.0f;
+        m_val[qi] = -INFINITY;
+        l_val[qi] = 0.0f;
+    }
+
+    const uint2* k_base = reinterpret_cast<const uint2*>(
+        k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
+    const uint2* v_base = reinterpret_cast<const uint2*>(
+        v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
+
+    for (int t = t0 + warp; t < t1; t += WARPS) {
+        uint2 kv = __ldg(&k_base[(size_t)t * 32 + lane]);
+        __half2 k0 = u32_to_h2(kv.x);
+        __half2 k1 = u32_to_h2(kv.y);
+
+        float scores[QPW];
+        #pragma unroll
+        for (int qi = 0; qi < QPW; ++qi) {
+            __half2 p = __hfma2(q0[qi], k0, __hmul2(q1[qi], k1));
+            float2 pf = __half22float2(p);
+            float dot = pf.x + pf.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            }
+            scores[qi] = dot;
+        }
+
+        uint2 vv = __ldg(&v_base[(size_t)t * 32 + lane]);
+        float2 vf0 = __half22float2(u32_to_h2(vv.x));
+        float2 vf1 = __half22float2(u32_to_h2(vv.y));
+
+        #pragma unroll
+        for (int qi = 0; qi < QPW; ++qi) {
+            float m_new   = fmaxf(m_val[qi], scores[qi]);
+            float exp_old = (l_val[qi] > 0.0f) ? __expf(m_val[qi] - m_new) : 0.0f;
+            float exp_cur = __expf(scores[qi] - m_new);
+            l_val[qi] = fmaf(l_val[qi], exp_old, exp_cur);
+            o0[qi] = fmaf(exp_cur, vf0.x, o0[qi] * exp_old);
+            o1[qi] = fmaf(exp_cur, vf0.y, o1[qi] * exp_old);
+            o2[qi] = fmaf(exp_cur, vf1.x, o2[qi] * exp_old);
+            o3[qi] = fmaf(exp_cur, vf1.y, o3[qi] * exp_old);
+            m_val[qi] = m_new;
+        }
+    }
+
+    __shared__ float  s_m[WARPS][QPW];
+    __shared__ float  s_l[WARPS][QPW];
+    __shared__ float4 s_o[WARPS][QPW][32];
+
+    #pragma unroll
+    for (int qi = 0; qi < QPW; ++qi) {
+        if (lane == 0) {
+            s_m[warp][qi] = m_val[qi];
+            s_l[warp][qi] = l_val[qi];
+        }
+        s_o[warp][qi][lane] = make_float4(o0[qi], o1[qi], o2[qi], o3[qi]);
+    }
+    __syncthreads();
+
+    const int qi      = warp;
+    const int q_local = q_grp * QPW + qi;
+    if (q_local >= gqa) return;
+    const int q_head  = kv_head * gqa + q_local;
+
+    float m_all = -INFINITY;
+    #pragma unroll
+    for (int p = 0; p < WARPS; ++p) m_all = fmaxf(m_all, s_m[p][qi]);
+
+    float l_all = 0.0f;
+    float w_sc[WARPS];
+    #pragma unroll
+    for (int p = 0; p < WARPS; ++p) {
+        w_sc[p] = (s_l[p][qi] > 0.0f) ? __expf(s_m[p][qi] - m_all) : 0.0f;
+        l_all += s_l[p][qi] * w_sc[p];
+    }
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+    for (int p = 0; p < WARPS; ++p) {
+        float4 vp = s_o[p][qi][lane];
+        acc.x = fmaf(vp.x, w_sc[p], acc.x);
+        acc.y = fmaf(vp.y, w_sc[p], acc.y);
+        acc.z = fmaf(vp.z, w_sc[p], acc.z);
+        acc.w = fmaf(vp.w, w_sc[p], acc.w);
+    }
+
+    if (num_splits == 1) {
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        __half2 h0 = __floats2half2_rn(acc.x * inv_l, acc.y * inv_l);
+        __half2 h1 = __floats2half2_rn(acc.z * inv_l, acc.w * inv_l);
+        uint2 packed;
+        memcpy(&packed.x, &h0, sizeof(uint32_t));
+        memcpy(&packed.y, &h1, sizeof(uint32_t));
+        uint2* o_dst = reinterpret_cast<uint2*>(out_direct + ((size_t)b * n_heads + q_head) * HD);
+        o_dst[lane] = packed;
+    } else {
+        const size_t sp_idx = ((size_t)b * n_heads + q_head) * num_splits + sp;
+        if (lane == 0) {
+            split_m[sp_idx] = m_all;
+            split_l[sp_idx] = l_all;
+        }
+        reinterpret_cast<float4*>(split_o + sp_idx * HD)[lane] = acc;
     }
 }
 
@@ -742,8 +941,8 @@ __global__ void oracle_attn_decode_split(
         }
         float score = dot * inv_sqrt_d;
         float m_new = fmaxf(m_val, score);
-        float exp_old = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
-        float exp_cur = expf(score - m_new);
+        float exp_old = (l_val > 0.0f) ? __expf(m_val - m_new) : 0.0f;
+        float exp_cur = __expf(score - m_new);
 
         l_val = l_val * exp_old + exp_cur;
         for (int e = 0; e < E; ++e) {
@@ -774,7 +973,7 @@ __global__ void oracle_attn_decode_split(
         float l_all = 0.0f;
         float w_scale[WARPS];
         for (int w = 0; w < WARPS; ++w) {
-            w_scale[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - m_all) : 0.0f;
+            w_scale[w] = (s_l[w] > 0.0f) ? __expf(s_m[w] - m_all) : 0.0f;
             l_all += s_l[w] * w_scale[w];
         }
         if (lane == 0) {
@@ -805,22 +1004,36 @@ __global__ void oracle_attn_decode_reduce(
     if (d >= head_dim) return;
 
     const size_t base = ((size_t)b * n_heads + q_head) * num_splits;
-    float m_all = -INFINITY;
-    for (int s = 0; s < num_splits; ++s) {
-        if (split_l[base + s] > 0.0f) m_all = fmaxf(m_all, split_m[base + s]);
+
+    __shared__ float s_w[ATTN_MAX_SPLITS];
+    if (d < 32) {
+        float ls = (d < num_splits) ? split_l[base + d] : 0.0f;
+        float ms = (ls > 0.0f) ? split_m[base + d] : -INFINITY;
+
+        float m_all = ms;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m_all = fmaxf(m_all, __shfl_xor_sync(0xFFFFFFFFu, m_all, off));
+        }
+        float ws = (ls > 0.0f) ? __expf(ms - m_all) : 0.0f;
+        float l_all = ls * ws;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            l_all += __shfl_xor_sync(0xFFFFFFFFu, l_all, off);
+        }
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        if (d < num_splits) s_w[d] = ws * inv_l;
     }
-    float l_all = 0.0f;
+    __syncthreads();
+
     float o_val = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
-        float ls = split_l[base + s];
-        if (ls > 0.0f) {
-            float ws = expf(split_m[base + s] - m_all);
-            l_all += ls * ws;
-            o_val = fmaf(split_o[(base + s) * head_dim + d], ws, o_val);
+        float w = s_w[s];
+        if (w > 0.0f) {
+            o_val = fmaf(split_o[(base + s) * head_dim + d], w, o_val);
         }
     }
-    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-    out[((size_t)b * n_heads + q_head) * head_dim + d] = __float2half(o_val * inv_l);
+    out[((size_t)b * n_heads + q_head) * head_dim + d] = __float2half(o_val);
 }
 
 inline void oracle_launch_attn_decode(
@@ -838,21 +1051,39 @@ inline void oracle_launch_attn_decode(
     int n_kv_heads,
     int head_dim,
     cudaStream_t stream) {
-    int bh = batch * n_heads;
-    int num_splits = (bh <= 32) ? 8 : ((bh <= 64) ? 4 : ((bh <= 128) ? 2 : 1));
-    if (num_splits > ATTN_MAX_SPLITS) num_splits = ATTN_MAX_SPLITS;
+    const int gqa = n_heads / n_kv_heads;
+    int num_splits = 1;
 
-    dim3 sp_grid(n_heads, batch, num_splits);
-    dim3 sp_block(32, 4);
-    size_t smem = (8 + 4 * head_dim) * sizeof(float);
-    oracle_attn_decode_split<<<sp_grid, sp_block, smem, stream>>>(
-        q, k_cache, v_cache, split_m, split_l, split_o, d_pos,
-        max_seq, n_heads, n_kv_heads, head_dim, num_splits);
+    if (head_dim == 128 && gqa >= 4) {
+        const int q_groups  = (gqa + 3) / 4;
+        const int blocks_xy = batch * n_kv_heads * q_groups;
+        num_splits = (blocks_xy <= 8) ? 16 : ((blocks_xy <= 16) ? 8 : ((blocks_xy <= 32) ? 4 : ((blocks_xy <= 64) ? 2 : 1)));
+        if (num_splits > ATTN_MAX_SPLITS) num_splits = ATTN_MAX_SPLITS;
 
-    dim3 rd_grid(n_heads, batch);
-    dim3 rd_block(head_dim);
-    oracle_attn_decode_reduce<<<rd_grid, rd_block, 0, stream>>>(
-        split_m, split_l, split_o, out, n_heads, head_dim, num_splits);
+        dim3 sp_grid(n_kv_heads * q_groups, batch, num_splits);
+        dim3 sp_block(32, 4);
+        oracle_attn_decode_gqa128<<<sp_grid, sp_block, 0, stream>>>(
+            q, k_cache, v_cache, split_m, split_l, split_o, out, d_pos,
+            max_seq, n_heads, n_kv_heads, num_splits, q_groups);
+    } else {
+        const int bh = batch * n_heads;
+        num_splits = (bh <= 32) ? 8 : ((bh <= 64) ? 4 : ((bh <= 128) ? 2 : 1));
+        if (num_splits > ATTN_MAX_SPLITS) num_splits = ATTN_MAX_SPLITS;
+
+        dim3 sp_grid(n_heads, batch, num_splits);
+        dim3 sp_block(32, 4);
+        size_t smem = (8 + 4 * head_dim) * sizeof(float);
+        oracle_attn_decode_split<<<sp_grid, sp_block, smem, stream>>>(
+            q, k_cache, v_cache, split_m, split_l, split_o, d_pos,
+            max_seq, n_heads, n_kv_heads, head_dim, num_splits);
+    }
+
+    if (num_splits > 1) {
+        dim3 rd_grid(n_heads, batch);
+        dim3 rd_block(head_dim);
+        oracle_attn_decode_reduce<<<rd_grid, rd_block, 0, stream>>>(
+            split_m, split_l, split_o, out, n_heads, head_dim, num_splits);
+    }
 }
 
 // 8. Causal GQA Prefill Attention (regime pp2048)

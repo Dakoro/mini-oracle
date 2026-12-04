@@ -57,7 +57,7 @@ struct CliOpts {
     std::string json_out   = "";
 };
 
-static inline size_t align128(size_t n) { return (n + 127ULL) & ~127ULL; }
+static inline size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
 
 struct StaticArena {
     uint8_t* base  = nullptr;
@@ -65,14 +65,14 @@ struct StaticArena {
     size_t   used  = 0;
 
     void allocate(size_t total_bytes) {
-        cap = align128(total_bytes);
+        cap = align256(total_bytes);
         CUDA_CHECK(cudaMalloc(&base, cap));
         used = 0;
     }
 
     template <typename T>
     T* take(size_t count) {
-        size_t bytes = align128(count * sizeof(T));
+        size_t bytes = align256(count * sizeof(T));
         if (used + bytes > cap) {
             std::fprintf(stderr, "Arena overflow (%zu + %zu > %zu)\n", used, bytes, cap);
             std::exit(2);
@@ -131,7 +131,7 @@ struct LtPlan {
         CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
             h, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned));
         cublasLtMatmulPreferenceDestroy(pref);
-        if (returned > 0) {
+        if (returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS && heur.workspaceSize <= ws_bytes) {
             algo = heur.algo;
             valid = true;
         }
@@ -421,16 +421,24 @@ static ParityResult run_parity_gate(
     auto v_init = make_vec(kv_elems, 0.5f);
 
     // 1. CPU FP32 reference
+    auto quant_and_deq = [&](const std::vector<float>& wf, int rows, int cols,
+                             std::vector<uint8_t>& h_qs, std::vector<__half>& h_sc) {
+        quantize_matrix_host(wf, rows, cols, qtype, h_qs, h_sc);
+        return dequantize_matrix_host(h_qs, h_sc, rows, cols, qtype);
+    };
+    std::vector<uint8_t> qs_qkv, qs_o, qs_gu, qs_dn;
+    std::vector<__half>  sc_qkv, sc_o, sc_gu, sc_dn;
+    auto w_qkv_ref = quant_and_deq(w_qkv_f, qkv_dim,      d,        qs_qkv, sc_qkv);
+    auto w_o_ref   = quant_and_deq(w_o_f,   d,            q_dim,    qs_o,   sc_o);
+    auto w_gu_ref  = quant_and_deq(w_gu_f,  2 * cfg.d_ff, d,        qs_gu,  sc_gu);
+    auto w_dn_ref  = quant_and_deq(w_dn_f,  d,            cfg.d_ff, qs_dn,  sc_dn);
+
     auto ref_out = cpu_reference_layer(
         cfg, p_batch, p_T, p_basepos, p_max_seq,
-        x_in, gamma1, gamma2, w_qkv_f, w_o_f, w_gu_f, w_dn_f, k_init, v_init);
+        x_in, gamma1, gamma2, w_qkv_ref, w_o_ref, w_gu_ref, w_dn_ref, k_init, v_init);
 
-    // 2. Quantize & upload single parity layer
-    auto upload_qmat = [&](const std::vector<float>& wf, int rows, int cols,
-                           StaticArena& arena) -> QuantMatrix {
-        std::vector<uint8_t> h_qs;
-        std::vector<__half>  h_sc;
-        quantize_matrix_host(wf, rows, cols, qtype, h_qs, h_sc);
+    auto upload_qmat = [&](const std::vector<uint8_t>& h_qs, const std::vector<__half>& h_sc,
+                           int rows, int cols, StaticArena& arena) -> QuantMatrix {
         QuantMatrix qm{};
         qm.rows = rows; qm.cols = cols; qm.qtype = qtype;
         qm.qs     = arena.take<uint8_t>(h_qs.size());
@@ -456,10 +464,10 @@ static ParityResult run_parity_gate(
     LayerWeights lw{};
     lw.gamma1    = arena.take<float>(d);
     lw.gamma2    = arena.take<float>(d);
-    lw.w_qkv     = upload_qmat(w_qkv_f, qkv_dim, d, arena);
-    lw.w_o       = upload_qmat(w_o_f, d, q_dim, arena);
-    lw.w_gate_up = upload_qmat(w_gu_f, 2 * cfg.d_ff, d, arena);
-    lw.w_down    = upload_qmat(w_dn_f, d, cfg.d_ff, arena);
+    lw.w_qkv     = upload_qmat(qs_qkv, sc_qkv, qkv_dim, d, arena);
+    lw.w_o       = upload_qmat(qs_o,   sc_o,   d, q_dim, arena);
+    lw.w_gate_up = upload_qmat(qs_gu,  sc_gu,  2 * cfg.d_ff, d, arena);
+    lw.w_down    = upload_qmat(qs_dn,  sc_dn,  d, cfg.d_ff, arena);
     lw.k_cache   = arena.take<__half>(kv_elems);
     lw.v_cache   = arena.take<__half>(kv_elems);
 
@@ -671,31 +679,31 @@ int main(int argc, char** argv) {
         (size_t)qkv_dim * d, (size_t)d * q_dim, (size_t)2 * cfg.d_ff * d, (size_t)d * cfg.d_ff});
 
     auto qmat_arena_bytes = [&](size_t nb) {
-        return align128(quant_qs_bytes(opts.qtype, nb)) + align128(nb * sizeof(__half));
+        return align256(quant_qs_bytes(opts.qtype, nb)) + align256(nb * sizeof(__half));
     };
     const size_t layer_arena_bytes =
-        2 * align128(d * sizeof(float))
+        2 * align256(d * sizeof(float))
         + qmat_arena_bytes(n_blk_qkv) + qmat_arena_bytes(n_blk_o)
         + qmat_arena_bytes(n_blk_gu)  + qmat_arena_bytes(n_blk_down)
-        + 2 * align128(kv_elems_layer * sizeof(__half));
+        + 2 * align256(kv_elems_layer * sizeof(__half));
 
     size_t ws_arena_bytes =
-        2 * align128((size_t)M * d * sizeof(__half))
-        + align128((size_t)M * qkv_dim * sizeof(__half))
-        + 2 * align128((size_t)M * q_dim * sizeof(__half))
-        + align128((size_t)M * 2 * cfg.d_ff * sizeof(__half))
-        + align128((size_t)M * cfg.d_ff * sizeof(__half))
-        + align128((size_t)M * max_K * sizeof(int8_t))
-        + align128((size_t)M * (max_K / QK_BLK) * sizeof(float))
-        + align128((size_t)M * (max_K / QK_BLK) * sizeof(int32_t))
-        + 2 * align128((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * sizeof(float))
-        + align128((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * cfg.head_dim * sizeof(float))
-        + 3 * 128ULL;
+        2 * align256((size_t)M * d * sizeof(__half))
+        + align256((size_t)M * qkv_dim * sizeof(__half))
+        + 2 * align256((size_t)M * q_dim * sizeof(__half))
+        + align256((size_t)M * 2 * cfg.d_ff * sizeof(__half))
+        + align256((size_t)M * cfg.d_ff * sizeof(__half))
+        + align256((size_t)M * max_K * sizeof(int8_t))
+        + align256((size_t)M * (max_K / QK_BLK) * sizeof(float))
+        + align256((size_t)M * (max_K / QK_BLK) * sizeof(int32_t))
+        + 2 * align256((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * sizeof(float))
+        + align256((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * cfg.head_dim * sizeof(float))
+        + 3 * 256ULL;
 
 #if USE_CUBLASLT
     const size_t lt_ws_bytes = 32ULL * 1024 * 1024;
     if (is_prefill) {
-        ws_arena_bytes += align128(max_w_elems * sizeof(__half)) + align128(lt_ws_bytes);
+        ws_arena_bytes += align256(max_w_elems * sizeof(__half)) + align256(lt_ws_bytes);
     }
 #endif
 

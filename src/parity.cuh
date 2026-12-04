@@ -76,6 +76,33 @@ inline void quantize_matrix_host(
     }
 }
 
+inline std::vector<float> dequantize_matrix_host(
+    const std::vector<uint8_t>& qs,
+    const std::vector<__half>&  scales,
+    int rows,
+    int cols,
+    QuantType qtype) {
+    const size_t nb = static_cast<size_t>(rows) * (cols / QK_BLK);
+    std::vector<float> out(nb * QK_BLK);
+    for (size_t b = 0; b < nb; ++b) {
+        float s = __half2float(scales[b]);
+        float* dst = out.data() + b * QK_BLK;
+        if (qtype == QuantType::Q4_0) {
+            const uint8_t* q = qs.data() + b * 16;
+            for (int j = 0; j < 16; ++j) {
+                dst[j]      = static_cast<float>(static_cast<int>(q[j] & 0xFu) - 8) * s;
+                dst[j + 16] = static_cast<float>(static_cast<int>(q[j] >> 4) - 8) * s;
+            }
+        } else {
+            const int8_t* q = reinterpret_cast<const int8_t*>(qs.data() + b * 32);
+            for (int i = 0; i < QK_BLK; ++i) {
+                dst[i] = static_cast<float>(q[i]) * s;
+            }
+        }
+    }
+    return out;
+}
+
 inline void cpu_rmsnorm(
     const float* x, const float* gamma, float* out, int M, int d_model, float eps) {
     for (int m = 0; m < M; ++m) {
