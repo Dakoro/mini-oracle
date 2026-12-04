@@ -288,23 +288,8 @@ static void dispatch_linear(
 #endif
 
     // Tiled dp4a GEMM path (n16 and pure-CUDA pp2048 fallback)
-    const int nb = K >> 5;
-    dim3 q_block(32, 4);
-    dim3 q_grid((nb + 3) / 4, M);
-    oracle_quantize_x_q8<<<q_grid, q_block, 0, stream>>>(x, ws.x_q8, ws.x_scales, ws.x_sums, M, K);
-
-    dim3 g_block(32, 8);
-    dim3 g_grid((N + 7) / 8, (M + 15) / 16);
-    const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(ws.x_q8);
-    if (W.qtype == QuantType::Q4_0) {
-        oracle_gemm_q4<InjectBug><<<g_grid, g_block, 0, stream>>>(
-            static_cast<const uint4*>(W.qs), W.scales, xq_i32, ws.x_scales, ws.x_sums,
-            residual, y, M, N, K);
-    } else {
-        oracle_gemm_q8<InjectBug><<<g_grid, g_block, 0, stream>>>(
-            static_cast<const uint4*>(W.qs), W.scales, xq_i32, ws.x_scales, ws.x_sums,
-            residual, y, M, N, K);
-    }
+    oracle_launch_gemm<InjectBug>(
+        W, x, ws.x_q8, ws.x_scales, ws.x_sums, residual, y, M, stream);
 }
 
 template <bool InjectBug>

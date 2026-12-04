@@ -361,7 +361,8 @@ inline void oracle_launch_gemv(
     }
 }
 
-// 4. Tiled dp4a GEMM (regime n16 + fallback pp2048)
+// 4. Tiled dp4a GEMM (regime n16 + fallback pp2048):
+//    SoA int4 shared memory (zero bank conflicts, 10.24 KB/block) + 2 rows/half-warp (6.7x fewer MIO loads)
 __global__ void oracle_quantize_x_q8(
     const __half* __restrict__ x,
     int8_t*       __restrict__ x_q8,
@@ -401,7 +402,8 @@ __global__ void oracle_quantize_x_q8(
 }
 
 template <bool InjectBug = false>
-__global__ void oracle_gemm_q4(
+__global__ __launch_bounds__(128, 6)
+void oracle_gemm_q4(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
     const int32_t* __restrict__ x_q8_i32,
@@ -413,94 +415,156 @@ __global__ void oracle_gemm_q4(
     int N,
     int K) {
     constexpr int BM = 16;
-    constexpr int WARPS = 8;
+    constexpr int KT = 16;
+    constexpr int kBias = InjectBug ? 7 : 8;
 
-    const int lane = threadIdx.x;
-    const int warp = threadIdx.y;
-    const int tid  = warp * 32 + lane;
-    const int row  = blockIdx.x * WARPS + warp;
-    const int m0   = blockIdx.y * BM;
+    const int tid   = threadIdx.x;
+    const int hlane = tid & 15;
+    const int hw    = tid >> 4;  // 8 half-warps -> 16 output rows/block
+    const int row0  = (blockIdx.x * 8 + hw) * 2;
+    const int row1  = row0 + 1;
+    const bool v0   = (row0 < N);
+    const bool v1   = (row1 < N);
+    const int m0    = blockIdx.y * BM;
     const int m_cnt = min(BM, M - m0);
-    const int nb   = K >> 5;
+    const int nb    = K >> 5;
 
-    __shared__ int32_t s_xq8[BM][32][9];
-    __shared__ float   s_xsc[BM][32];
-    __shared__ int32_t s_xsum[BM][32];
+    // SoA layout: each int4 load across hlane=0..15 hits 32 distinct banks (0 bank conflicts)
+    __shared__ int4  s_xq8_0[BM][KT];
+    __shared__ int4  s_xq8_1[BM][KT];
+    __shared__ uint2 s_xmeta[BM][KT];  // {float_as_uint(scale), (uint32_t)qsum}
 
-    float acc[BM];
+    float acc0[BM];
+    float acc1[BM];
     #pragma unroll
-    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < BM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
 
-    for (int kb = 0; kb < nb; kb += 32) {
-        for (int idx = tid; idx < BM * 32; idx += WARPS * 32) {
-            int lm = idx >> 5;
-            int lb = idx & 31;
+    for (int kb = 0; kb < nb; kb += KT) {
+        #pragma unroll
+        for (int idx = tid; idx < BM * KT; idx += 128) {
+            int lm = idx >> 4;
+            int lb = idx & 15;
             int gm = m0 + lm;
             int gb = kb + lb;
             if (lm < m_cnt && gb < nb) {
                 const int4* src = reinterpret_cast<const int4*>(
                     x_q8_i32 + ((size_t)gm * nb + gb) * 8);
-                int4 v0 = src[0];
-                int4 v1 = src[1];
-                s_xq8[lm][lb][0] = v0.x; s_xq8[lm][lb][1] = v0.y;
-                s_xq8[lm][lb][2] = v0.z; s_xq8[lm][lb][3] = v0.w;
-                s_xq8[lm][lb][4] = v1.x; s_xq8[lm][lb][5] = v1.y;
-                s_xq8[lm][lb][6] = v1.z; s_xq8[lm][lb][7] = v1.w;
-                s_xsc[lm][lb]  = x_scales[(size_t)gm * nb + gb];
-                s_xsum[lm][lb] = x_sums[(size_t)gm * nb + gb];
+                s_xq8_0[lm][lb] = __ldg(&src[0]);
+                s_xq8_1[lm][lb] = __ldg(&src[1]);
+                float sc   = __ldg(&x_scales[(size_t)gm * nb + gb]);
+                int32_t sm = __ldg(&x_sums[(size_t)gm * nb + gb]);
+                s_xmeta[lm][lb] = make_uint2(__float_as_uint(sc), static_cast<uint32_t>(sm));
             }
         }
         __syncthreads();
 
-        if (row < N && (kb + lane) < nb) {
-            uint4 wq = __ldg(&qs[(size_t)row * nb + kb + lane]);
-            float ws = __half2float(__ldg(&scales[(size_t)row * nb + kb + lane]));
+        const int gb = kb + hlane;
+        if (v0 && gb < nb) {
+            uint4 wq0 = __ldg(&qs[(size_t)row0 * nb + gb]);
+            float ws0 = __half2float(__ldg(&scales[(size_t)row0 * nb + gb]));
+            int a0 = static_cast<int>(wq0.x & 0x0F0F0F0Fu);
+            int a1 = static_cast<int>(wq0.y & 0x0F0F0F0Fu);
+            int a2 = static_cast<int>(wq0.z & 0x0F0F0F0Fu);
+            int a3 = static_cast<int>(wq0.w & 0x0F0F0F0Fu);
+            int a4 = static_cast<int>((wq0.x >> 4) & 0x0F0F0F0Fu);
+            int a5 = static_cast<int>((wq0.y >> 4) & 0x0F0F0F0Fu);
+            int a6 = static_cast<int>((wq0.z >> 4) & 0x0F0F0F0Fu);
+            int a7 = static_cast<int>((wq0.w >> 4) & 0x0F0F0F0Fu);
 
-            int w0 = static_cast<int>(wq.x & 0x0F0F0F0Fu);
-            int w1 = static_cast<int>(wq.y & 0x0F0F0F0Fu);
-            int w2 = static_cast<int>(wq.z & 0x0F0F0F0Fu);
-            int w3 = static_cast<int>(wq.w & 0x0F0F0F0Fu);
-            int w4 = static_cast<int>((wq.x >> 4) & 0x0F0F0F0Fu);
-            int w5 = static_cast<int>((wq.y >> 4) & 0x0F0F0F0Fu);
-            int w6 = static_cast<int>((wq.z >> 4) & 0x0F0F0F0Fu);
-            int w7 = static_cast<int>((wq.w >> 4) & 0x0F0F0F0Fu);
-            constexpr int kBias = InjectBug ? 7 : 8;
+            uint4 wq1{};
+            float ws1 = 0.0f;
+            int b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+            if (v1) {
+                wq1 = __ldg(&qs[(size_t)row1 * nb + gb]);
+                ws1 = __half2float(__ldg(&scales[(size_t)row1 * nb + gb]));
+                b0 = static_cast<int>(wq1.x & 0x0F0F0F0Fu);
+                b1 = static_cast<int>(wq1.y & 0x0F0F0F0Fu);
+                b2 = static_cast<int>(wq1.z & 0x0F0F0F0Fu);
+                b3 = static_cast<int>(wq1.w & 0x0F0F0F0Fu);
+                b4 = static_cast<int>((wq1.x >> 4) & 0x0F0F0F0Fu);
+                b5 = static_cast<int>((wq1.y >> 4) & 0x0F0F0F0Fu);
+                b6 = static_cast<int>((wq1.z >> 4) & 0x0F0F0F0Fu);
+                b7 = static_cast<int>((wq1.w >> 4) & 0x0F0F0F0Fu);
+            }
 
-            #pragma unroll
-            for (int m = 0; m < BM; ++m) {
-                if (m < m_cnt) {
-                    const int32_t* xw = &s_xq8[m][lane][0];
-                    int isum = 0;
-                    isum = __dp4a(w0, xw[0], isum);
-                    isum = __dp4a(w1, xw[1], isum);
-                    isum = __dp4a(w2, xw[2], isum);
-                    isum = __dp4a(w3, xw[3], isum);
-                    isum = __dp4a(w4, xw[4], isum);
-                    isum = __dp4a(w5, xw[5], isum);
-                    isum = __dp4a(w6, xw[6], isum);
-                    isum = __dp4a(w7, xw[7], isum);
-                    isum -= kBias * s_xsum[m][lane];
-                    acc[m] = fmaf(static_cast<float>(isum), ws * s_xsc[m][lane], acc[m]);
+            if (m_cnt == BM) {
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    int4  x0 = s_xq8_0[m][hlane];
+                    int4  x1 = s_xq8_1[m][hlane];
+                    uint2 xm = s_xmeta[m][hlane];
+                    float   xsc  = __uint_as_float(xm.x);
+                    int32_t bias = kBias * static_cast<int32_t>(xm.y);
+
+                    int s0 = -bias;
+                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
+                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
+                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
+                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+
+                    if (v1) {
+                        int s1 = -bias;
+                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
+                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
+                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    }
+                }
+            } else {
+                for (int m = 0; m < m_cnt; ++m) {
+                    int4  x0 = s_xq8_0[m][hlane];
+                    int4  x1 = s_xq8_1[m][hlane];
+                    uint2 xm = s_xmeta[m][hlane];
+                    float   xsc  = __uint_as_float(xm.x);
+                    int32_t bias = kBias * static_cast<int32_t>(xm.y);
+
+                    int s0 = -bias;
+                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
+                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
+                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
+                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+
+                    if (v1) {
+                        int s1 = -bias;
+                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
+                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
+                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    }
                 }
             }
         }
         __syncthreads();
     }
 
-    if (row < N) {
-        for (int m = 0; m < m_cnt; ++m) {
-            float v = warp_reduce_sum(acc[m]);
-            if (lane == 0) {
-                size_t out_idx = (size_t)(m0 + m) * N + row;
-                if (residual != nullptr) v += __half2float(residual[out_idx]);
-                y[out_idx] = __float2half(v);
+    for (int m = 0; m < m_cnt; ++m) {
+        float r0 = halfwarp_reduce_sum(acc0[m]);
+        float r1 = halfwarp_reduce_sum(acc1[m]);
+        if (hlane == 0) {
+            if (v0) {
+                size_t idx0 = (size_t)(m0 + m) * N + row0;
+                if (residual != nullptr) r0 += __half2float(residual[idx0]);
+                y[idx0] = __float2half(r0);
+            }
+            if (v1) {
+                size_t idx1 = (size_t)(m0 + m) * N + row1;
+                if (residual != nullptr) r1 += __half2float(residual[idx1]);
+                y[idx1] = __float2half(r1);
             }
         }
     }
 }
 
 template <bool InjectBug = false>
-__global__ void oracle_gemm_q8(
+__global__ __launch_bounds__(128, 6)
+void oracle_gemm_q8(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
     const int32_t* __restrict__ x_q8_i32,
@@ -512,64 +576,93 @@ __global__ void oracle_gemm_q8(
     int N,
     int K) {
     constexpr int BM = 16;
-    constexpr int WARPS = 8;
+    constexpr int KT = 16;
 
-    const int lane = threadIdx.x;
-    const int warp = threadIdx.y;
-    const int tid  = warp * 32 + lane;
-    const int row  = blockIdx.x * WARPS + warp;
-    const int m0   = blockIdx.y * BM;
+    const int tid   = threadIdx.x;
+    const int hlane = tid & 15;
+    const int hw    = tid >> 4;
+    const int row0  = (blockIdx.x * 8 + hw) * 2;
+    const int row1  = row0 + 1;
+    const bool v0   = (row0 < N);
+    const bool v1   = (row1 < N);
+    const int m0    = blockIdx.y * BM;
     const int m_cnt = min(BM, M - m0);
-    const int nb   = K >> 5;
+    const int nb    = K >> 5;
 
-    __shared__ int32_t s_xq8[BM][32][9];
-    __shared__ float   s_xsc[BM][32];
+    __shared__ int4  s_xq8_0[BM][KT];
+    __shared__ int4  s_xq8_1[BM][KT];
+    __shared__ float s_xsc[BM][KT];
 
-    float acc[BM];
+    float acc0[BM];
+    float acc1[BM];
     #pragma unroll
-    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < BM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
 
-    for (int kb = 0; kb < nb; kb += 32) {
-        for (int idx = tid; idx < BM * 32; idx += WARPS * 32) {
-            int lm = idx >> 5;
-            int lb = idx & 31;
+    for (int kb = 0; kb < nb; kb += KT) {
+        #pragma unroll
+        for (int idx = tid; idx < BM * KT; idx += 128) {
+            int lm = idx >> 4;
+            int lb = idx & 15;
             int gm = m0 + lm;
             int gb = kb + lb;
             if (lm < m_cnt && gb < nb) {
                 const int4* src = reinterpret_cast<const int4*>(
                     x_q8_i32 + ((size_t)gm * nb + gb) * 8);
-                int4 v0 = src[0];
-                int4 v1 = src[1];
-                s_xq8[lm][lb][0] = v0.x; s_xq8[lm][lb][1] = v0.y;
-                s_xq8[lm][lb][2] = v0.z; s_xq8[lm][lb][3] = v0.w;
-                s_xq8[lm][lb][4] = v1.x; s_xq8[lm][lb][5] = v1.y;
-                s_xq8[lm][lb][6] = v1.z; s_xq8[lm][lb][7] = v1.w;
-                s_xsc[lm][lb] = x_scales[(size_t)gm * nb + gb];
+                s_xq8_0[lm][lb] = __ldg(&src[0]);
+                s_xq8_1[lm][lb] = __ldg(&src[1]);
+                s_xsc[lm][lb]   = __ldg(&x_scales[(size_t)gm * nb + gb]);
             }
         }
         __syncthreads();
 
-        if (row < N && (kb + lane) < nb) {
-            size_t b_idx = (size_t)row * nb + kb + lane;
-            uint4 w0 = __ldg(&qs[2 * b_idx + 0]);
-            uint4 w1 = __ldg(&qs[2 * b_idx + 1]);
-            float ws = __half2float(__ldg(&scales[b_idx]));
-            if constexpr (InjectBug) ws = -ws;
+        const int gb = kb + hlane;
+        if (v0 && gb < nb) {
+            size_t b0_idx = (size_t)row0 * nb + gb;
+            uint4 w0a = __ldg(&qs[2 * b0_idx + 0]);
+            uint4 w0b = __ldg(&qs[2 * b0_idx + 1]);
+            float ws0 = __half2float(__ldg(&scales[b0_idx]));
+            if constexpr (InjectBug) ws0 = -ws0;
 
-            #pragma unroll
-            for (int m = 0; m < BM; ++m) {
-                if (m < m_cnt) {
-                    const int32_t* xw = &s_xq8[m][lane][0];
-                    int isum = 0;
-                    isum = __dp4a(static_cast<int>(w0.x), xw[0], isum);
-                    isum = __dp4a(static_cast<int>(w0.y), xw[1], isum);
-                    isum = __dp4a(static_cast<int>(w0.z), xw[2], isum);
-                    isum = __dp4a(static_cast<int>(w0.w), xw[3], isum);
-                    isum = __dp4a(static_cast<int>(w1.x), xw[4], isum);
-                    isum = __dp4a(static_cast<int>(w1.y), xw[5], isum);
-                    isum = __dp4a(static_cast<int>(w1.z), xw[6], isum);
-                    isum = __dp4a(static_cast<int>(w1.w), xw[7], isum);
-                    acc[m] = fmaf(static_cast<float>(isum), ws * s_xsc[m][lane], acc[m]);
+            uint4 w1a{}, w1b{};
+            float ws1 = 0.0f;
+            if (v1) {
+                size_t b1_idx = (size_t)row1 * nb + gb;
+                w1a = __ldg(&qs[2 * b1_idx + 0]);
+                w1b = __ldg(&qs[2 * b1_idx + 1]);
+                ws1 = __half2float(__ldg(&scales[b1_idx]));
+                if constexpr (InjectBug) ws1 = -ws1;
+            }
+
+            for (int m = 0; m < m_cnt; ++m) {
+                int4  x0  = s_xq8_0[m][hlane];
+                int4  x1  = s_xq8_1[m][hlane];
+                float xsc = s_xsc[m][hlane];
+
+                int s0 = 0;
+                s0 = __dp4a(static_cast<int>(w0a.x), x0.x, s0);
+                s0 = __dp4a(static_cast<int>(w0a.y), x0.y, s0);
+                s0 = __dp4a(static_cast<int>(w0a.z), x0.z, s0);
+                s0 = __dp4a(static_cast<int>(w0a.w), x0.w, s0);
+                s0 = __dp4a(static_cast<int>(w0b.x), x1.x, s0);
+                s0 = __dp4a(static_cast<int>(w0b.y), x1.y, s0);
+                s0 = __dp4a(static_cast<int>(w0b.z), x1.z, s0);
+                s0 = __dp4a(static_cast<int>(w0b.w), x1.w, s0);
+                acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+
+                if (v1) {
+                    int s1 = 0;
+                    s1 = __dp4a(static_cast<int>(w1a.x), x0.x, s1);
+                    s1 = __dp4a(static_cast<int>(w1a.y), x0.y, s1);
+                    s1 = __dp4a(static_cast<int>(w1a.z), x0.z, s1);
+                    s1 = __dp4a(static_cast<int>(w1a.w), x0.w, s1);
+                    s1 = __dp4a(static_cast<int>(w1b.x), x1.x, s1);
+                    s1 = __dp4a(static_cast<int>(w1b.y), x1.y, s1);
+                    s1 = __dp4a(static_cast<int>(w1b.z), x1.z, s1);
+                    s1 = __dp4a(static_cast<int>(w1b.w), x1.w, s1);
+                    acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
                 }
             }
         }
@@ -577,15 +670,51 @@ __global__ void oracle_gemm_q8(
     }
 
     (void)x_sums;
-    if (row < N) {
-        for (int m = 0; m < m_cnt; ++m) {
-            float v = warp_reduce_sum(acc[m]);
-            if (lane == 0) {
-                size_t out_idx = (size_t)(m0 + m) * N + row;
-                if (residual != nullptr) v += __half2float(residual[out_idx]);
-                y[out_idx] = __float2half(v);
+    for (int m = 0; m < m_cnt; ++m) {
+        float r0 = halfwarp_reduce_sum(acc0[m]);
+        float r1 = halfwarp_reduce_sum(acc1[m]);
+        if (hlane == 0) {
+            if (v0) {
+                size_t idx0 = (size_t)(m0 + m) * N + row0;
+                if (residual != nullptr) r0 += __half2float(residual[idx0]);
+                y[idx0] = __float2half(r0);
+            }
+            if (v1) {
+                size_t idx1 = (size_t)(m0 + m) * N + row1;
+                if (residual != nullptr) r1 += __half2float(residual[idx1]);
+                y[idx1] = __float2half(r1);
             }
         }
+    }
+}
+
+template <bool InjectBug>
+inline void oracle_launch_gemm(
+    const QuantMatrix& W,
+    const __half* x,
+    int8_t* x_q8,
+    float* x_scales,
+    int32_t* x_sums,
+    const __half* residual,
+    __half* y,
+    int M,
+    cudaStream_t stream) {
+    const int nb = W.cols >> 5;
+    dim3 q_block(32, 4);
+    dim3 q_grid((nb + 3) / 4, M);
+    oracle_quantize_x_q8<<<q_grid, q_block, 0, stream>>>(x, x_q8, x_scales, x_sums, M, W.cols);
+
+    dim3 g_block(128);
+    dim3 g_grid((W.rows + 15) / 16, (M + 15) / 16);
+    const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(x_q8);
+    if (W.qtype == QuantType::Q4_0) {
+        oracle_gemm_q4<InjectBug><<<g_grid, g_block, 0, stream>>>(
+            static_cast<const uint4*>(W.qs), W.scales, xq_i32, x_scales, x_sums,
+            residual, y, M, W.rows, W.cols);
+    } else {
+        oracle_gemm_q8<InjectBug><<<g_grid, g_block, 0, stream>>>(
+            static_cast<const uint4*>(W.qs), W.scales, xq_i32, x_scales, x_sums,
+            residual, y, M, W.rows, W.cols);
     }
 }
 
