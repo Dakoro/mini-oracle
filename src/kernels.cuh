@@ -3,23 +3,20 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 
-// Quantization formats. Q4_0 and Q8_0 are implemented with block_size = 32
-// (exact 18 B / 34 B per 32 weights, planarized into 16B-aligned qs + contiguous fp16 scales
-// so every GPU load is a legal, coalesced 128-bit int4/uint4 transaction).
-// Enum is extensible to Q4_K / FP8 / NVFP4 on Blackwell (sm_120 / sm_121).
+// Quantization formats (block_size = 32; extensible to Q4_K / FP8 / NVFP4 on sm_120/sm_121).
 enum class QuantType {
     Q4_0 = 0,
     Q8_0 = 1,
-    // Reserved for future sm_120 / sm_121 extensions:
-    // Q4_K, FP8, NVFP4
 };
 
 constexpr int QK_BLK = 32;
+constexpr int ATTN_MAX_SPLITS = 16;
 
 inline size_t quant_bytes_per_block(QuantType q) {
-    return (q == QuantType::Q4_0) ? 18 : 34;  // 16B qs + 2B scale | 32B qs + 2B scale
+    return (q == QuantType::Q4_0) ? 18 : 34;
 }
 
 inline size_t quant_qs_bytes(QuantType q, size_t n_blocks) {
@@ -27,10 +24,10 @@ inline size_t quant_qs_bytes(QuantType q, size_t n_blocks) {
 }
 
 struct QuantMatrix {
-    void*   qs     = nullptr;  // Q4_0: uint4[N * nb] | Q8_0: uint4[N * 2 * nb]
-    __half* scales = nullptr;  // __half[N * nb]
-    int rows = 0;              // N (out_features)
-    int cols = 0;              // K (in_features, multiple of 32)
+    void*   qs     = nullptr;
+    __half* scales = nullptr;
+    int rows = 0;
+    int cols = 0;
     QuantType qtype = QuantType::Q4_0;
 };
 
@@ -42,9 +39,21 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-// ============================================================================
+__device__ __forceinline__ float halfwarp_reduce_sum(float v) {
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off, 16);
+    }
+    return v;
+}
+
+__device__ __forceinline__ __half2 u32_to_h2(uint32_t u) {
+    __half2 h;
+    memcpy(&h, &u, sizeof(h));
+    return h;
+}
+
 // 1. Streaming read-only memory ceiling micro-benchmark (--sol-memcpy)
-// ============================================================================
 __global__ void oracle_sol_memcpy_read(
     const uint4* __restrict__ data, size_t n_vec4, float* __restrict__ sink) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -54,15 +63,12 @@ __global__ void oracle_sol_memcpy_read(
         uint4 v = __ldg(&data[i]);
         acc ^= v.x ^ v.y ^ v.z ^ v.w;
     }
-    // Prevent dead-code elimination with a single write per block
     if (threadIdx.x == 0 && acc == 0xDEADBEEFu) {
         sink[blockIdx.x] = static_cast<float>(acc);
     }
 }
 
-// ============================================================================
-// 2. Fused RMSNorm: out[m, i] = x[m, i] * rsqrt(mean(x^2) + eps) * gamma[i]
-// ============================================================================
+// 2. Fused RMSNorm
 __global__ void oracle_rmsnorm(
     const __half* __restrict__ x,
     const float*  __restrict__ gamma,
@@ -100,29 +106,23 @@ __global__ void oracle_rmsnorm(
     }
 }
 
-// ============================================================================
-// 3. GEMV (regime n1): 128-bit vectorized warp-reduced Q4_0 & Q8_0
-//    1 warp per output row, 4 warps (128 threads) per block.
-//    Coalesced 512B/warp uint4 reads on qs, optional fused residual add.
-// ============================================================================
+// 3. GEMV (regime n1): half-warp (16 lanes), 2 rows/half-warp, 128-bit uint4 x loads,
+//    exact FP16 bit-trick Q4 unpack + __hfma2 (no I2F, 8x fewer x LSU requests)
 template <bool InjectBug>
-__device__ __forceinline__ float dot_q4_word_fp16(
-    uint32_t word, const __half2* __restrict__ x_lo, const __half2* __restrict__ x_hi) {
-    constexpr int kBias = InjectBug ? 7 : 8;
-    float2 xl0 = __half22float2(__ldg(&x_lo[0]));
-    float2 xl1 = __half22float2(__ldg(&x_lo[1]));
-    float2 xh0 = __half22float2(__ldg(&x_hi[0]));
-    float2 xh1 = __half22float2(__ldg(&x_hi[1]));
+__device__ __forceinline__ __half2 dot_q4_word_h2(
+    uint32_t wd, uint32_t xlo0, uint32_t xlo1, uint32_t xhi0, uint32_t xhi1, __half2 acc) {
+    constexpr uint32_t kZeroBits = InjectBug ? 0x64076407u : 0x64086408u;
+    const __half2 kZero = u32_to_h2(kZeroBits);
 
-    float acc = 0.0f;
-    acc = fmaf(static_cast<float>(static_cast<int>((word >>  0) & 0xFu) - kBias), xl0.x, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >>  4) & 0xFu) - kBias), xh0.x, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >>  8) & 0xFu) - kBias), xl0.y, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >> 12) & 0xFu) - kBias), xh0.y, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >> 16) & 0xFu) - kBias), xl1.x, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >> 20) & 0xFu) - kBias), xh1.x, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >> 24) & 0xFu) - kBias), xl1.y, acc);
-    acc = fmaf(static_cast<float>(static_cast<int>((word >> 28) & 0xFu) - kBias), xh1.y, acc);
+    uint32_t u_lo0 = ((wd & 0x000Fu) | ((wd & 0x0F00u) << 8)) | 0x64006400u;
+    uint32_t u_lo1 = (((wd >> 16) & 0x000Fu) | ((wd >> 8) & 0x000F0000u)) | 0x64006400u;
+    uint32_t u_hi0 = (((wd >> 4) & 0x000Fu) | ((wd << 4) & 0x000F0000u)) | 0x64006400u;
+    uint32_t u_hi1 = (((wd >> 20) & 0x000Fu) | ((wd >> 12) & 0x000F0000u)) | 0x64006400u;
+
+    acc = __hfma2(__hsub2(u32_to_h2(u_lo0), kZero), u32_to_h2(xlo0), acc);
+    acc = __hfma2(__hsub2(u32_to_h2(u_lo1), kZero), u32_to_h2(xlo1), acc);
+    acc = __hfma2(__hsub2(u32_to_h2(u_hi0), kZero), u32_to_h2(xhi0), acc);
+    acc = __hfma2(__hsub2(u32_to_h2(u_hi1), kZero), u32_to_h2(xhi1), acc);
     return acc;
 }
 
@@ -135,42 +135,78 @@ __global__ void oracle_gemv_q4(
     __half*       __restrict__ y,
     int N,
     int K) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int row  = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (row >= N) return;
+    const int hlane = threadIdx.x & 15;
+    const int hw    = threadIdx.x >> 4;
+    const int row0  = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
+    const int row1  = row0 + 1;
+    const bool v0   = (row0 < N);
+    const bool v1   = (row1 < N);
 
     const int nb = K >> 5;
-    const uint4*  row_qs = qs     + (size_t)row * nb;
-    const __half* row_sc = scales + (size_t)row * nb;
-    const __half2* x2    = reinterpret_cast<const __half2*>(x);
+    const uint4*  qs0 = qs     + (size_t)row0 * nb;
+    const __half* sc0 = scales + (size_t)row0 * nb;
+    const uint4*  qs1 = qs     + (size_t)row1 * nb;
+    const __half* sc1 = scales + (size_t)row1 * nb;
+    const uint4*  x4  = reinterpret_cast<const uint4*>(x);
 
-    float acc = 0.0f;
-    for (int b = lane; b < nb; b += 32) {
-        uint4 w = __ldg(&row_qs[b]);
-        float s = __half2float(__ldg(&row_sc[b]));
-        const __half2* xb_lo = x2 + (b << 4);
-        const __half2* xb_hi = xb_lo + 8;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
 
-        float blk = dot_q4_word_fp16<InjectBug>(w.x, xb_lo + 0, xb_hi + 0)
-                  + dot_q4_word_fp16<InjectBug>(w.y, xb_lo + 2, xb_hi + 2)
-                  + dot_q4_word_fp16<InjectBug>(w.z, xb_lo + 4, xb_hi + 4)
-                  + dot_q4_word_fp16<InjectBug>(w.w, xb_lo + 6, xb_hi + 6);
-        acc = fmaf(blk, s, acc);
+    if (v0) {
+        for (int b = hlane; b < nb; b += 16) {
+            uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
+            uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
+            uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
+            uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
+
+            uint4 w0 = __ldg(&qs0[b]);
+            float s0 = __half2float(__ldg(&sc0[b]));
+            uint4 w1{};
+            float s1 = 0.0f;
+            if (v1) {
+                w1 = __ldg(&qs1[b]);
+                s1 = __half2float(__ldg(&sc1[b]));
+            }
+
+            __half2 a0 = __float2half2_rn(0.0f);
+            a0 = dot_q4_word_h2<InjectBug>(w0.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0.y, xl0.z, xl0.w, xh0.z, xh0.w, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
+            float2 f0 = __half22float2(a0);
+            acc0 = fmaf(f0.x + f0.y, s0, acc0);
+
+            if (v1) {
+                __half2 a1 = __float2half2_rn(0.0f);
+                a1 = dot_q4_word_h2<InjectBug>(w1.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
+                a1 = dot_q4_word_h2<InjectBug>(w1.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
+                a1 = dot_q4_word_h2<InjectBug>(w1.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
+                a1 = dot_q4_word_h2<InjectBug>(w1.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
+                float2 f1 = __half22float2(a1);
+                acc1 = fmaf(f1.x + f1.y, s1, acc1);
+            }
+        }
     }
 
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        if (residual != nullptr) acc += __half2float(residual[row]);
-        y[row] = __float2half(acc);
+    acc0 = halfwarp_reduce_sum(acc0);
+    acc1 = halfwarp_reduce_sum(acc1);
+    if (hlane == 0) {
+        if (v0) {
+            if (residual != nullptr) acc0 += __half2float(residual[row0]);
+            y[row0] = __float2half(acc0);
+        }
+        if (v1) {
+            if (residual != nullptr) acc1 += __half2float(residual[row1]);
+            y[row1] = __float2half(acc1);
+        }
     }
 }
 
 template <bool InjectBug>
-__device__ __forceinline__ float dot_q8_word_fp16(
-    uint32_t word, const __half2* __restrict__ x2) {
-    float2 x0 = __half22float2(__ldg(&x2[0]));
-    float2 x1 = __half22float2(__ldg(&x2[1]));
+__device__ __forceinline__ float dot_q8_word_h2(
+    uint32_t word, uint32_t x0_bits, uint32_t x1_bits) {
+    float2 x0 = __half22float2(u32_to_h2(x0_bits));
+    float2 x1 = __half22float2(u32_to_h2(x1_bits));
     int b0 = static_cast<int>(static_cast<int8_t>((word >>  0) & 0xFFu));
     int b1 = static_cast<int>(static_cast<int8_t>((word >>  8) & 0xFFu));
     int b2 = static_cast<int>(static_cast<int8_t>((word >> 16) & 0xFFu));
@@ -193,45 +229,97 @@ __global__ void oracle_gemv_q8(
     __half*       __restrict__ y,
     int N,
     int K) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int row  = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (row >= N) return;
+    const int hlane = threadIdx.x & 15;
+    const int hw    = threadIdx.x >> 4;
+    const int row0  = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
+    const int row1  = row0 + 1;
+    const bool v0   = (row0 < N);
+    const bool v1   = (row1 < N);
 
     const int nb = K >> 5;
-    const uint4*  row_qs = qs     + (size_t)row * (2 * nb);
-    const __half* row_sc = scales + (size_t)row * nb;
-    const __half2* x2    = reinterpret_cast<const __half2*>(x);
+    const uint4*  qs0 = qs     + (size_t)row0 * (2 * nb);
+    const __half* sc0 = scales + (size_t)row0 * nb;
+    const uint4*  qs1 = qs     + (size_t)row1 * (2 * nb);
+    const __half* sc1 = scales + (size_t)row1 * nb;
+    const uint4*  x4  = reinterpret_cast<const uint4*>(x);
 
-    float acc = 0.0f;
-    for (int b = lane; b < nb; b += 32) {
-        uint4 w0 = __ldg(&row_qs[2 * b + 0]);
-        uint4 w1 = __ldg(&row_qs[2 * b + 1]);
-        float s  = __half2float(__ldg(&row_sc[b]));
-        const __half2* xb = x2 + (b << 4);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
 
-        float blk = dot_q8_word_fp16<InjectBug>(w0.x, xb +  0)
-                  + dot_q8_word_fp16<InjectBug>(w0.y, xb +  2)
-                  + dot_q8_word_fp16<InjectBug>(w0.z, xb +  4)
-                  + dot_q8_word_fp16<InjectBug>(w0.w, xb +  6)
-                  + dot_q8_word_fp16<InjectBug>(w1.x, xb +  8)
-                  + dot_q8_word_fp16<InjectBug>(w1.y, xb + 10)
-                  + dot_q8_word_fp16<InjectBug>(w1.z, xb + 12)
-                  + dot_q8_word_fp16<InjectBug>(w1.w, xb + 14);
-        acc = fmaf(blk, s, acc);
+    if (v0) {
+        for (int b = hlane; b < nb; b += 16) {
+            uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
+            uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
+            uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
+            uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
+
+            uint4 w0a = __ldg(&qs0[2 * b + 0]);
+            uint4 w0b = __ldg(&qs0[2 * b + 1]);
+            float s0  = __half2float(__ldg(&sc0[b]));
+
+            float blk0 = dot_q8_word_h2<InjectBug>(w0a.x, xl0.x, xl0.y)
+                       + dot_q8_word_h2<InjectBug>(w0a.y, xl0.z, xl0.w)
+                       + dot_q8_word_h2<InjectBug>(w0a.z, xl1.x, xl1.y)
+                       + dot_q8_word_h2<InjectBug>(w0a.w, xl1.z, xl1.w)
+                       + dot_q8_word_h2<InjectBug>(w0b.x, xh0.x, xh0.y)
+                       + dot_q8_word_h2<InjectBug>(w0b.y, xh0.z, xh0.w)
+                       + dot_q8_word_h2<InjectBug>(w0b.z, xh1.x, xh1.y)
+                       + dot_q8_word_h2<InjectBug>(w0b.w, xh1.z, xh1.w);
+            acc0 = fmaf(blk0, s0, acc0);
+
+            if (v1) {
+                uint4 w1a = __ldg(&qs1[2 * b + 0]);
+                uint4 w1b = __ldg(&qs1[2 * b + 1]);
+                float s1  = __half2float(__ldg(&sc1[b]));
+                float blk1 = dot_q8_word_h2<InjectBug>(w1a.x, xl0.x, xl0.y)
+                           + dot_q8_word_h2<InjectBug>(w1a.y, xl0.z, xl0.w)
+                           + dot_q8_word_h2<InjectBug>(w1a.z, xl1.x, xl1.y)
+                           + dot_q8_word_h2<InjectBug>(w1a.w, xl1.z, xl1.w)
+                           + dot_q8_word_h2<InjectBug>(w1b.x, xh0.x, xh0.y)
+                           + dot_q8_word_h2<InjectBug>(w1b.y, xh0.z, xh0.w)
+                           + dot_q8_word_h2<InjectBug>(w1b.z, xh1.x, xh1.y)
+                           + dot_q8_word_h2<InjectBug>(w1b.w, xh1.z, xh1.w);
+                acc1 = fmaf(blk1, s1, acc1);
+            }
+        }
     }
 
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        if (residual != nullptr) acc += __half2float(residual[row]);
-        y[row] = __float2half(acc);
+    acc0 = halfwarp_reduce_sum(acc0);
+    acc1 = halfwarp_reduce_sum(acc1);
+    if (hlane == 0) {
+        if (v0) {
+            if (residual != nullptr) acc0 += __half2float(residual[row0]);
+            y[row0] = __float2half(acc0);
+        }
+        if (v1) {
+            if (residual != nullptr) acc1 += __half2float(residual[row1]);
+            y[row1] = __float2half(acc1);
+        }
     }
 }
 
-// ============================================================================
-// 4. Tiled dp4a GEMM (regime n16 + fallback pp2048):
-//    On-the-fly Q8_1 activation quantizer + shared-memory tiled __dp4a GEMM.
-// ============================================================================
+template <bool InjectBug>
+inline void oracle_launch_gemv(
+    const QuantMatrix& W,
+    const __half* x,
+    const __half* residual,
+    __half* y,
+    cudaStream_t stream) {
+    // 64 threads = 4 half-warps = 8 output rows per block (high wave count across 36..192 SMs)
+    constexpr int THREADS = 64;
+    constexpr int ROWS_PER_BLK = (THREADS / 16) * 2;
+    dim3 grid((W.rows + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
+    dim3 block(THREADS);
+    if (W.qtype == QuantType::Q4_0) {
+        oracle_gemv_q4<InjectBug><<<grid, block, 0, stream>>>(
+            static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
+    } else {
+        oracle_gemv_q8<InjectBug><<<grid, block, 0, stream>>>(
+            static_cast<const uint4*>(W.qs), W.scales, x, residual, y, W.rows, W.cols);
+    }
+}
+
+// 4. Tiled dp4a GEMM (regime n16 + fallback pp2048)
 __global__ void oracle_quantize_x_q8(
     const __half* __restrict__ x,
     int8_t*       __restrict__ x_q8,
@@ -240,7 +328,7 @@ __global__ void oracle_quantize_x_q8(
     int M,
     int K) {
     const int nb  = K >> 5;
-    const int blk = blockIdx.x * blockDim.y + threadIdx.y;  // 1 warp per block of 32
+    const int blk = blockIdx.x * blockDim.y + threadIdx.y;
     const int m   = blockIdx.y;
     if (m >= M || blk >= nb) return;
 
@@ -293,7 +381,6 @@ __global__ void oracle_gemm_q4(
     const int m_cnt = min(BM, M - m0);
     const int nb   = K >> 5;
 
-    // Padded inner stride (9 instead of 8) removes shared-memory bank conflicts
     __shared__ int32_t s_xq8[BM][32][9];
     __shared__ float   s_xsc[BM][32];
     __shared__ int32_t s_xsum[BM][32];
@@ -303,7 +390,6 @@ __global__ void oracle_gemm_q4(
     for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int kb = 0; kb < nb; kb += 32) {
-        // Cooperatively load up to 16 x 32 blocks of quantized activations
         for (int idx = tid; idx < BM * 32; idx += WARPS * 32) {
             int lm = idx >> 5;
             int lb = idx & 31;
@@ -461,9 +547,7 @@ __global__ void oracle_gemm_q8(
     }
 }
 
-// ============================================================================
 // 5. Dequantize Q4_0 / Q8_0 -> FP16 scratch (for cuBLASLt Tensor Core pp2048)
-// ============================================================================
 template <bool InjectBug = false>
 __global__ void oracle_dequant_gemm_q4(
     const uint4*  __restrict__ qs,
@@ -519,10 +603,7 @@ __global__ void oracle_dequant_gemm_q8(
     }
 }
 
-// ============================================================================
 // 6. Split-Half NeoX RoPE + Contiguous FP16 KV-Cache Update
-//    KV layout per layer: [batch, n_kv_heads, max_seq, head_dim]
-// ============================================================================
 __global__ void oracle_rope_kv_cache(
     const __half* __restrict__ qkv,
     __half*       __restrict__ q_out,
@@ -536,13 +617,14 @@ __global__ void oracle_rope_kv_cache(
     int n_kv_heads,
     int head_dim,
     float rope_theta) {
-    const int h_idx = blockIdx.x;  // 0..n_heads-1 -> Q, n_heads..n_heads+n_kv_heads-1 -> K,V
-    const int tok   = blockIdx.y;  // 0..batch*T_step-1
-    const int i     = threadIdx.x; // 0..head_dim/2 - 1
+    const int h_idx = blockIdx.x;
+    const int tok   = blockIdx.y;
+    const int i     = threadIdx.x;
     const int half_d = head_dim >> 1;
     if (i >= half_d) return;
 
     const int b   = tok / T_step;
+    if (b >= batch) return;
     const int t   = tok - b * T_step;
     const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
 
@@ -578,54 +660,82 @@ __global__ void oracle_rope_kv_cache(
     }
 }
 
-// ============================================================================
-// 7. GQA Decode Attention (online softmax split across 4 warps per head)
-// ============================================================================
-__global__ void oracle_attn_decode(
+// 7. FlashDecoding Split-KV GQA Decode Attention (vectorized 64/128-bit KV loads + high wave count)
+__device__ __forceinline__ void load_vec_fp16(
+    const __half* __restrict__ ptr, int lane, int E, float* out) {
+    if (E == 4) {
+        uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr) + lane);
+        float2 f0 = __half22float2(u32_to_h2(v.x));
+        float2 f1 = __half22float2(u32_to_h2(v.y));
+        out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    } else if (E == 8) {
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr) + lane);
+        float2 f0 = __half22float2(u32_to_h2(v.x));
+        float2 f1 = __half22float2(u32_to_h2(v.y));
+        float2 f2 = __half22float2(u32_to_h2(v.z));
+        float2 f3 = __half22float2(u32_to_h2(v.w));
+        out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+        out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+    } else if (E == 2) {
+        uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(ptr) + lane);
+        float2 f0 = __half22float2(u32_to_h2(v));
+        out[0] = f0.x; out[1] = f0.y;
+    } else {
+        for (int e = 0; e < E; ++e) out[e] = __half2float(__ldg(&ptr[lane * E + e]));
+    }
+}
+
+__global__ void oracle_attn_decode_split(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
-    __half*       __restrict__ out,
+    float*        __restrict__ split_m,
+    float*        __restrict__ split_l,
+    float*        __restrict__ split_o,
     const int*    __restrict__ d_pos,
     int max_seq,
     int n_heads,
     int n_kv_heads,
-    int head_dim) {
+    int head_dim,
+    int num_splits) {
     constexpr int WARPS = 4;
-    constexpr int MAX_E = 8;  // supports head_dim up to 256
+    constexpr int MAX_E = 8;
 
     const int lane   = threadIdx.x;
     const int warp   = threadIdx.y;
     const int q_head = blockIdx.x;
     const int b      = blockIdx.y;
+    const int sp     = blockIdx.z;
     const int kv_head = q_head / (n_heads / n_kv_heads);
     const int kv_len  = (*d_pos) + 1;
     const int E       = head_dim >> 5;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
 
-    const __half* q_ptr = q + ((size_t)b * n_heads + q_head) * head_dim;
+    const int chunk = (kv_len + num_splits - 1) / num_splits;
+    const int t0    = sp * chunk;
+    const int t1    = min(kv_len, t0 + chunk);
+
+    const __half* q_ptr  = q + ((size_t)b * n_heads + q_head) * head_dim;
     const __half* k_base = k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
     const __half* v_base = v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
 
     float q_reg[MAX_E];
     float o_reg[MAX_E];
+    load_vec_fp16(q_ptr, lane, E, q_reg);
     #pragma unroll
-    for (int e = 0; e < MAX_E; ++e) {
-        if (e < E) q_reg[e] = __half2float(q_ptr[lane + (e << 5)]);
-        o_reg[e] = 0.0f;
-    }
+    for (int e = 0; e < MAX_E; ++e) o_reg[e] = 0.0f;
 
     float m_val = -INFINITY;
     float l_val = 0.0f;
 
-    for (int t = warp; t < kv_len; t += WARPS) {
-        const __half* kt = k_base + (size_t)t * head_dim;
-        const __half* vt = v_base + (size_t)t * head_dim;
+    for (int t = t0 + warp; t < t1; t += WARPS) {
+        float k_reg[MAX_E];
+        float v_reg[MAX_E];
+        load_vec_fp16(k_base + (size_t)t * head_dim, lane, E, k_reg);
+        load_vec_fp16(v_base + (size_t)t * head_dim, lane, E, v_reg);
 
         float dot = 0.0f;
-        for (int e = 0; e < E; ++e) {
-            dot = fmaf(q_reg[e], __half2float(__ldg(&kt[lane + (e << 5)])), dot);
-        }
+        for (int e = 0; e < E; ++e) dot = fmaf(q_reg[e], k_reg[e], dot);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
@@ -637,7 +747,7 @@ __global__ void oracle_attn_decode(
 
         l_val = l_val * exp_old + exp_cur;
         for (int e = 0; e < E; ++e) {
-            o_reg[e] = fmaf(exp_cur, __half2float(__ldg(&vt[lane + (e << 5)])), o_reg[e] * exp_old);
+            o_reg[e] = fmaf(exp_cur, v_reg[e], o_reg[e] * exp_old);
         }
         m_val = m_new;
     }
@@ -652,11 +762,12 @@ __global__ void oracle_attn_decode(
         s_l[warp] = l_val;
     }
     for (int e = 0; e < E; ++e) {
-        s_o[warp * head_dim + lane + (e << 5)] = o_reg[e];
+        s_o[warp * head_dim + lane * E + e] = o_reg[e];
     }
     __syncthreads();
 
     if (warp == 0) {
+        const size_t sp_idx = ((size_t)b * n_heads + q_head) * num_splits + sp;
         float m_all = -INFINITY;
         for (int w = 0; w < WARPS; ++w) m_all = fmaxf(m_all, s_m[w]);
 
@@ -666,20 +777,85 @@ __global__ void oracle_attn_decode(
             w_scale[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - m_all) : 0.0f;
             l_all += s_l[w] * w_scale[w];
         }
-        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        __half* o_dst = out + ((size_t)b * n_heads + q_head) * head_dim;
+        if (lane == 0) {
+            split_m[sp_idx] = m_all;
+            split_l[sp_idx] = l_all;
+        }
+        float* o_dst = split_o + sp_idx * head_dim;
         for (int e = 0; e < E; ++e) {
-            int d = lane + (e << 5);
+            int d = lane * E + e;
             float sum = 0.0f;
             for (int w = 0; w < WARPS; ++w) sum = fmaf(s_o[w * head_dim + d], w_scale[w], sum);
-            o_dst[d] = __float2half(sum * inv_l);
+            o_dst[d] = sum;
         }
     }
 }
 
-// ============================================================================
-// 8. Causal GQA Prefill Attention (regime pp2048, shared-memory KV tiling)
-// ============================================================================
+__global__ void oracle_attn_decode_reduce(
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    const float* __restrict__ split_o,
+    __half*      __restrict__ out,
+    int n_heads,
+    int head_dim,
+    int num_splits) {
+    const int q_head = blockIdx.x;
+    const int b      = blockIdx.y;
+    const int d      = threadIdx.x;
+    if (d >= head_dim) return;
+
+    const size_t base = ((size_t)b * n_heads + q_head) * num_splits;
+    float m_all = -INFINITY;
+    for (int s = 0; s < num_splits; ++s) {
+        if (split_l[base + s] > 0.0f) m_all = fmaxf(m_all, split_m[base + s]);
+    }
+    float l_all = 0.0f;
+    float o_val = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        float ls = split_l[base + s];
+        if (ls > 0.0f) {
+            float ws = expf(split_m[base + s] - m_all);
+            l_all += ls * ws;
+            o_val = fmaf(split_o[(base + s) * head_dim + d], ws, o_val);
+        }
+    }
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    out[((size_t)b * n_heads + q_head) * head_dim + d] = __float2half(o_val * inv_l);
+}
+
+inline void oracle_launch_attn_decode(
+    const __half* q,
+    const __half* k_cache,
+    const __half* v_cache,
+    __half* out,
+    float* split_m,
+    float* split_l,
+    float* split_o,
+    const int* d_pos,
+    int batch,
+    int max_seq,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    cudaStream_t stream) {
+    int bh = batch * n_heads;
+    int num_splits = (bh <= 32) ? 8 : ((bh <= 64) ? 4 : ((bh <= 128) ? 2 : 1));
+    if (num_splits > ATTN_MAX_SPLITS) num_splits = ATTN_MAX_SPLITS;
+
+    dim3 sp_grid(n_heads, batch, num_splits);
+    dim3 sp_block(32, 4);
+    size_t smem = (8 + 4 * head_dim) * sizeof(float);
+    oracle_attn_decode_split<<<sp_grid, sp_block, smem, stream>>>(
+        q, k_cache, v_cache, split_m, split_l, split_o, d_pos,
+        max_seq, n_heads, n_kv_heads, head_dim, num_splits);
+
+    dim3 rd_grid(n_heads, batch);
+    dim3 rd_block(head_dim);
+    oracle_attn_decode_reduce<<<rd_grid, rd_block, 0, stream>>>(
+        split_m, split_l, split_o, out, n_heads, head_dim, num_splits);
+}
+
+// 8. Causal GQA Prefill Attention (regime pp2048)
 __global__ void oracle_attn_prefill(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -777,9 +953,7 @@ __global__ void oracle_attn_prefill(
     }
 }
 
-// ============================================================================
-// 9. Fused SwiGLU activation: out[m, i] = silu(gate_up[m, i]) * gate_up[m, d_ff + i]
-// ============================================================================
+// 9. Fused SwiGLU
 __global__ void oracle_swiglu(
     const __half* __restrict__ gate_up,
     __half*       __restrict__ out,
@@ -797,9 +971,7 @@ __global__ void oracle_swiglu(
     out[idx] = __float2half(silu * u);
 }
 
-// ============================================================================
-// 10. Device-side position stepper (for CUDA Graph replay) & Checksum sink
-// ============================================================================
+// 10. Device-side position stepper & Checksum sink
 __global__ void oracle_step_pos(int* d_pos, int base_pos, int max_steps) {
     int p = *d_pos + 1;
     if (p >= base_pos + max_steps) p = base_pos;

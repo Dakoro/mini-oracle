@@ -174,6 +174,9 @@ struct Workspace {
     __half*  dequant_w = nullptr; // [max_N * max_K] (pp2048 cuBLASLt only)
     void*    lt_ws    = nullptr;
     size_t   lt_ws_bytes = 0;
+    float*   attn_split_m = nullptr;
+    float*   attn_split_l = nullptr;
+    float*   attn_split_o = nullptr;
     int*     d_pos    = nullptr;
     double*  d_chk    = nullptr;
     int*     d_bad    = nullptr;
@@ -263,16 +266,7 @@ static void dispatch_linear(
     const int N = W.rows;
     const int K = W.cols;
     if (M == 1) {
-        constexpr int WARPS = 4;
-        dim3 grid((N + WARPS - 1) / WARPS);
-        dim3 block(WARPS * 32);
-        if (W.qtype == QuantType::Q4_0) {
-            oracle_gemv_q4<InjectBug><<<grid, block, 0, stream>>>(
-                static_cast<const uint4*>(W.qs), W.scales, x, residual, y, N, K);
-        } else {
-            oracle_gemv_q8<InjectBug><<<grid, block, 0, stream>>>(
-                static_cast<const uint4*>(W.qs), W.scales, x, residual, y, N, K);
-        }
+        oracle_launch_gemv<InjectBug>(W, x, residual, y, stream);
         return;
     }
 
@@ -345,12 +339,10 @@ static void launch_layer(
 
     // 4. GQA Attention
     if (!is_prefill) {
-        dim3 attn_grid(cfg.n_heads, batch);
-        dim3 attn_block(32, 4);
-        size_t smem = (8 + 4 * cfg.head_dim) * sizeof(float);
-        oracle_attn_decode<<<attn_grid, attn_block, smem, stream>>>(
-            ws.q_buf, lw.k_cache, lw.v_cache, ws.attn_out, ws.d_pos,
-            max_seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+        oracle_launch_attn_decode(
+            ws.q_buf, lw.k_cache, lw.v_cache, ws.attn_out,
+            ws.attn_split_m, ws.attn_split_l, ws.attn_split_o, ws.d_pos,
+            batch, max_seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, stream);
     } else {
         dim3 attn_grid(cfg.n_heads, (T_step + 3) / 4);
         dim3 attn_block(32, 4);
@@ -482,6 +474,12 @@ static ParityResult run_parity_gate(
     ws.x_q8     = arena.take<int8_t>((size_t)M * max_K);
     ws.x_scales = arena.take<float>((size_t)M * (max_K / QK_BLK));
     ws.x_sums   = arena.take<int32_t>((size_t)M * (max_K / QK_BLK));
+    {
+        size_t sp_n = (size_t)p_batch * cfg.n_heads * ATTN_MAX_SPLITS;
+        ws.attn_split_m = arena.take<float>(sp_n);
+        ws.attn_split_l = arena.take<float>(sp_n);
+        ws.attn_split_o = arena.take<float>(sp_n * cfg.head_dim);
+    }
     ws.d_pos    = arena.take<int>(1);
 
 #if USE_CUBLASLT
@@ -690,6 +688,8 @@ int main(int argc, char** argv) {
         + align128((size_t)M * max_K * sizeof(int8_t))
         + align128((size_t)M * (max_K / QK_BLK) * sizeof(float))
         + align128((size_t)M * (max_K / QK_BLK) * sizeof(int32_t))
+        + 2 * align128((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * sizeof(float))
+        + align128((size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS * cfg.head_dim * sizeof(float))
         + 3 * 128ULL;
 
 #if USE_CUBLASLT
@@ -755,6 +755,12 @@ int main(int argc, char** argv) {
     ws.x_q8     = arena.take<int8_t>((size_t)M * max_K);
     ws.x_scales = arena.take<float>((size_t)M * (max_K / QK_BLK));
     ws.x_sums   = arena.take<int32_t>((size_t)M * (max_K / QK_BLK));
+    {
+        size_t sp_n = (size_t)opts.batch * cfg.n_heads * ATTN_MAX_SPLITS;
+        ws.attn_split_m = arena.take<float>(sp_n);
+        ws.attn_split_l = arena.take<float>(sp_n);
+        ws.attn_split_o = arena.take<float>(sp_n * cfg.head_dim);
+    }
     ws.d_pos    = arena.take<int>(1);
     ws.d_chk    = arena.take<double>(1);
     ws.d_bad    = arena.take<int>(1);
