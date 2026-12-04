@@ -184,6 +184,36 @@ struct Workspace {
 };
 
 // Streaming read-only memory ceiling benchmark (buffer > L2 cache, freed right after)
+__global__ void oracle_init_q_bytes(uint32_t* dst, size_t n_words, uint32_t seed, bool is_q4) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = idx; i < n_words; i += stride) {
+        uint32_t h = static_cast<uint32_t>(i) * 0x9E3779B9u ^ seed;
+        h = (h ^ (h >> 16)) * 0x7FEB352Du;
+        h = (h ^ (h >> 15)) * 0x846CA68Bu;
+        h = h ^ (h >> 16);
+        if (is_q4) {
+            uint32_t w = 0;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                uint32_t nib = (h >> (4 * b)) & 0xFu;
+                if (nib == 0u) nib = 8u;  // symétrique [-7..+7], moyenne nulle
+                w |= (nib << (4 * b));
+            }
+            dst[i] = w;
+        } else {
+            uint32_t w = 0;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                uint32_t v = (h >> (8 * b)) & 0xFFu;
+                if (v == 0x80u) v = 0u;   // symétrique [-127..+127], moyenne nulle
+                w |= (v << (8 * b));
+            }
+            dst[i] = w;
+        }
+    }
+}
+
 static double run_sol_memcpy_bench(cudaStream_t stream) {
     const size_t bytes  = 256ULL * 1024 * 1024;  // 256 MiB (> 128 MiB L2 of GB202)
     const size_t n_vec4 = bytes / sizeof(uint4);
@@ -671,24 +701,29 @@ int main(int argc, char** argv) {
 
     StaticArena arena;
     arena.allocate(cfg.n_layers * layer_arena_bytes + ws_arena_bytes + 4096ULL);
-
-    // Deterministic non-zero initialization (valid scales & finite activations, no NaN)
-    CUDA_CHECK(cudaMemsetAsync(arena.base, 0x11, arena.cap, stream));
+    CUDA_CHECK(cudaMemsetAsync(arena.base, 0, arena.cap, stream));
 
     std::vector<LayerWeights> layers(cfg.n_layers);
+    uint32_t init_seed = 0x12345678u;
     auto alloc_qmat = [&](int rows, int cols) -> QuantMatrix {
         size_t nb = (size_t)rows * (cols / QK_BLK);
+        size_t qs_bytes = quant_qs_bytes(opts.qtype, nb);
         QuantMatrix qm{};
         qm.rows = rows; qm.cols = cols; qm.qtype = opts.qtype;
-        qm.qs     = arena.take<uint8_t>(quant_qs_bytes(opts.qtype, nb));
+        qm.qs     = arena.take<uint8_t>(qs_bytes);
         qm.scales = arena.take<__half>(nb);
+        size_t n_words = qs_bytes / sizeof(uint32_t);
+        int blocks = static_cast<int>(std::min<size_t>((n_words + 255) / 256, 4096));
+        oracle_init_q_bytes<<<blocks, 256, 0, stream>>>(
+            static_cast<uint32_t*>(qm.qs), n_words, init_seed, opts.qtype == QuantType::Q4_0);
+        init_seed += 0x9E3779B9u;
         return qm;
     };
 
-    // Host small scale/gamma init to keep activations numerically bounded across L layers
     std::vector<float> h_gamma(d, 1.0f);
     const size_t max_nb = std::max({n_blk_qkv, n_blk_o, n_blk_gu, n_blk_down});
-    std::vector<__half> h_scales(max_nb, __float2half(0.002f));
+    float base_scale = ((opts.qtype == QuantType::Q4_0) ? 0.09f : 0.005f) / std::sqrt(static_cast<float>(d));
+    std::vector<__half> h_scales(max_nb, __float2half(base_scale));
 
     for (int l = 0; l < cfg.n_layers; ++l) {
         auto& lw = layers[l];
@@ -738,7 +773,9 @@ int main(int argc, char** argv) {
 #endif
 
     // Initialize input activation x with small bounded values
-    std::vector<__half> h_x((size_t)M * d, __float2half(0.1f));
+    DetRng x_rng(0xABCDEF0123456789ULL);
+    std::vector<__half> h_x((size_t)M * d);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2half(x_rng.uniform(0.5f));
     CUDA_CHECK(cudaMemcpyAsync(ws.x, h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice, stream));
     int init_pos = is_prefill ? 0 : opts.ctx;
     CUDA_CHECK(cudaMemcpyAsync(ws.d_pos, &init_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
