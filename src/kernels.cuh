@@ -147,7 +147,41 @@ __global__ void oracle_gemv_q4(
         const __half* sc0 = scales + (size_t)row * nb;
 
         float acc = 0.0f;
-        for (int b = hlane; b < nb; b += 16) {
+        int b = hlane;
+        for (; b + 16 < nb; b += 32) {
+            uint4  w0a = __ldg(&qs0[b]);
+            __half s0a = __ldg(&sc0[b]);
+            uint4  w0b = __ldg(&qs0[b + 16]);
+            __half s0b = __ldg(&sc0[b + 16]);
+
+            uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
+            uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
+            uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
+            uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
+
+            __half2 a0 = __float2half2_rn(0.0f);
+            a0 = dot_q4_word_h2<InjectBug>(w0a.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0a.y, xl0.z, xl0.w, xh0.z, xh0.w, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0a.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
+            a0 = dot_q4_word_h2<InjectBug>(w0a.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
+            float2 f0 = __half22float2(a0);
+            acc = fmaf(f0.x + f0.y, __half2float(s0a), acc);
+
+            int b2 = b + 16;
+            xl0 = __ldg(&x4[(b2 << 2) + 0]);
+            xl1 = __ldg(&x4[(b2 << 2) + 1]);
+            xh0 = __ldg(&x4[(b2 << 2) + 2]);
+            xh1 = __ldg(&x4[(b2 << 2) + 3]);
+
+            __half2 a1 = __float2half2_rn(0.0f);
+            a1 = dot_q4_word_h2<InjectBug>(w0b.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
+            a1 = dot_q4_word_h2<InjectBug>(w0b.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
+            a1 = dot_q4_word_h2<InjectBug>(w0b.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
+            a1 = dot_q4_word_h2<InjectBug>(w0b.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
+            float2 f1 = __half22float2(a1);
+            acc = fmaf(f1.x + f1.y, __half2float(s0b), acc);
+        }
+        if (b < nb) {
             uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
             uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
             uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
@@ -185,7 +219,73 @@ __global__ void oracle_gemv_q4(
         float acc1 = 0.0f;
 
         if (v0) {
-            for (int b = hlane; b < nb; b += 16) {
+            int b = hlane;
+            for (; b + 16 < nb; b += 32) {
+                uint4  w0a = __ldg(&qs0[b]);
+                __half s0a = __ldg(&sc0[b]);
+                uint4  w1a{};
+                __half s1a = __float2half(0.0f);
+                if (v1) {
+                    w1a = __ldg(&qs1[b]);
+                    s1a = __ldg(&sc1[b]);
+                }
+                int b2 = b + 16;
+                uint4  w0b = __ldg(&qs0[b2]);
+                __half s0b = __ldg(&sc0[b2]);
+                uint4  w1b{};
+                __half s1b = __float2half(0.0f);
+                if (v1) {
+                    w1b = __ldg(&qs1[b2]);
+                    s1b = __ldg(&sc1[b2]);
+                }
+
+                uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
+                uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
+                uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
+                uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
+
+                __half2 a0 = __float2half2_rn(0.0f);
+                a0 = dot_q4_word_h2<InjectBug>(w0a.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0a.y, xl0.z, xl0.w, xh0.z, xh0.w, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0a.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0a.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
+                float2 f0 = __half22float2(a0);
+                acc0 = fmaf(f0.x + f0.y, __half2float(s0a), acc0);
+
+                if (v1) {
+                    __half2 a1 = __float2half2_rn(0.0f);
+                    a1 = dot_q4_word_h2<InjectBug>(w1a.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1a.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1a.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1a.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
+                    float2 f1 = __half22float2(a1);
+                    acc1 = fmaf(f1.x + f1.y, __half2float(s1a), acc1);
+                }
+
+                xl0 = __ldg(&x4[(b2 << 2) + 0]);
+                xl1 = __ldg(&x4[(b2 << 2) + 1]);
+                xh0 = __ldg(&x4[(b2 << 2) + 2]);
+                xh1 = __ldg(&x4[(b2 << 2) + 3]);
+
+                a0 = __float2half2_rn(0.0f);
+                a0 = dot_q4_word_h2<InjectBug>(w0b.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0b.y, xl0.z, xl0.w, xh0.z, xh0.w, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0b.z, xl1.x, xl1.y, xh1.x, xh1.y, a0);
+                a0 = dot_q4_word_h2<InjectBug>(w0b.w, xl1.z, xl1.w, xh1.z, xh1.w, a0);
+                f0 = __half22float2(a0);
+                acc0 = fmaf(f0.x + f0.y, __half2float(s0b), acc0);
+
+                if (v1) {
+                    __half2 a1 = __float2half2_rn(0.0f);
+                    a1 = dot_q4_word_h2<InjectBug>(w1b.x, xl0.x, xl0.y, xh0.x, xh0.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1b.y, xl0.z, xl0.w, xh0.z, xh0.w, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1b.z, xl1.x, xl1.y, xh1.x, xh1.y, a1);
+                    a1 = dot_q4_word_h2<InjectBug>(w1b.w, xl1.z, xl1.w, xh1.z, xh1.w, a1);
+                    float2 f1 = __half22float2(a1);
+                    acc1 = fmaf(f1.x + f1.y, __half2float(s1b), acc1);
+                }
+            }
+            if (b < nb) {
                 uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
                 uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
                 uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
@@ -455,7 +555,7 @@ void oracle_gemm_q4(
                 s_xq8_0[lm][lb] = __ldg(&src[0]);
                 s_xq8_1[lm][lb] = __ldg(&src[1]);
                 float sc   = __ldg(&x_scales[(size_t)gm * nb + gb]);
-                int32_t sm = __ldg(&x_sums[(size_t)gm * nb + gb]);
+                int32_t sm = -kBias * __ldg(&x_sums[(size_t)gm * nb + gb]);
                 s_xmeta[lm][lb] = make_uint2(__float_as_uint(sc), static_cast<uint32_t>(sm));
             }
         }
@@ -493,50 +593,57 @@ void oracle_gemm_q4(
             if (m_cnt == BM) {
                 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
-                    int4  x0 = s_xq8_0[m][hlane];
-                    int4  x1 = s_xq8_1[m][hlane];
                     uint2 xm = s_xmeta[m][hlane];
                     float   xsc  = __uint_as_float(xm.x);
-                    int32_t bias = kBias * static_cast<int32_t>(xm.y);
+                    int32_t init = static_cast<int32_t>(xm.y);
 
-                    int s0 = -bias;
+                    int4 x0 = s_xq8_0[m][hlane];
+                    int s0 = init;
                     s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
                     s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                    int s1 = init;
+                    if (v1) {
+                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                    }
+
+                    int4 x1 = s_xq8_1[m][hlane];
                     s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
                     s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
                     acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-
                     if (v1) {
-                        int s1 = -bias;
-                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
                         s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
                         s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
                         acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
                     }
                 }
             } else {
-                for (int m = 0; m < m_cnt; ++m) {
-                    int4  x0 = s_xq8_0[m][hlane];
-                    int4  x1 = s_xq8_1[m][hlane];
-                    uint2 xm = s_xmeta[m][hlane];
-                    float   xsc  = __uint_as_float(xm.x);
-                    int32_t bias = kBias * static_cast<int32_t>(xm.y);
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    if (m < m_cnt) {
+                        uint2 xm = s_xmeta[m][hlane];
+                        float   xsc  = __uint_as_float(xm.x);
+                        int32_t init = static_cast<int32_t>(xm.y);
 
-                    int s0 = -bias;
-                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
-                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
-                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
-                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
-                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                        int4 x0 = s_xq8_0[m][hlane];
+                        int s0 = init;
+                        s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
+                        s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                        int s1 = init;
+                        if (v1) {
+                            s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                            s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                        }
 
-                    if (v1) {
-                        int s1 = -bias;
-                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
-                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
-                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
-                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                        int4 x1 = s_xq8_1[m][hlane];
+                        s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
+                        s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
+                        acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                        if (v1) {
+                            s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
+                            s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
+                            acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                        }
                     }
                 }
             }
@@ -544,19 +651,22 @@ void oracle_gemm_q4(
         __syncthreads();
     }
 
-    for (int m = 0; m < m_cnt; ++m) {
-        float r0 = halfwarp_reduce_sum(acc0[m]);
-        float r1 = halfwarp_reduce_sum(acc1[m]);
-        if (hlane == 0) {
-            if (v0) {
-                size_t idx0 = (size_t)(m0 + m) * N + row0;
-                if (residual != nullptr) r0 += __half2float(residual[idx0]);
-                y[idx0] = __float2half(r0);
-            }
-            if (v1) {
-                size_t idx1 = (size_t)(m0 + m) * N + row1;
-                if (residual != nullptr) r1 += __half2float(residual[idx1]);
-                y[idx1] = __float2half(r1);
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < m_cnt) {
+            float r0 = halfwarp_reduce_sum(acc0[m]);
+            float r1 = halfwarp_reduce_sum(acc1[m]);
+            if (hlane == 0) {
+                if (v0) {
+                    size_t idx0 = (size_t)(m0 + m) * N + row0;
+                    if (residual != nullptr) r0 += __half2float(residual[idx0]);
+                    y[idx0] = __float2half(r0);
+                }
+                if (v1) {
+                    size_t idx1 = (size_t)(m0 + m) * N + row1;
+                    if (residual != nullptr) r1 += __half2float(residual[idx1]);
+                    y[idx1] = __float2half(r1);
+                }
             }
         }
     }
@@ -636,33 +746,71 @@ void oracle_gemm_q8(
                 if constexpr (InjectBug) ws1 = -ws1;
             }
 
-            for (int m = 0; m < m_cnt; ++m) {
-                int4  x0  = s_xq8_0[m][hlane];
-                int4  x1  = s_xq8_1[m][hlane];
-                float xsc = s_xsc[m][hlane];
-
-                int s0 = 0;
-                s0 = __dp4a(static_cast<int>(w0a.x), x0.x, s0);
-                s0 = __dp4a(static_cast<int>(w0a.y), x0.y, s0);
-                s0 = __dp4a(static_cast<int>(w0a.z), x0.z, s0);
-                s0 = __dp4a(static_cast<int>(w0a.w), x0.w, s0);
-                s0 = __dp4a(static_cast<int>(w0b.x), x1.x, s0);
-                s0 = __dp4a(static_cast<int>(w0b.y), x1.y, s0);
-                s0 = __dp4a(static_cast<int>(w0b.z), x1.z, s0);
-                s0 = __dp4a(static_cast<int>(w0b.w), x1.w, s0);
-                acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-
-                if (v1) {
+            if (m_cnt == BM) {
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    float xsc = s_xsc[m][hlane];
+                    int4 x0 = s_xq8_0[m][hlane];
+                    int s0 = 0;
+                    s0 = __dp4a(static_cast<int>(w0a.x), x0.x, s0);
+                    s0 = __dp4a(static_cast<int>(w0a.y), x0.y, s0);
+                    s0 = __dp4a(static_cast<int>(w0a.z), x0.z, s0);
+                    s0 = __dp4a(static_cast<int>(w0a.w), x0.w, s0);
                     int s1 = 0;
-                    s1 = __dp4a(static_cast<int>(w1a.x), x0.x, s1);
-                    s1 = __dp4a(static_cast<int>(w1a.y), x0.y, s1);
-                    s1 = __dp4a(static_cast<int>(w1a.z), x0.z, s1);
-                    s1 = __dp4a(static_cast<int>(w1a.w), x0.w, s1);
-                    s1 = __dp4a(static_cast<int>(w1b.x), x1.x, s1);
-                    s1 = __dp4a(static_cast<int>(w1b.y), x1.y, s1);
-                    s1 = __dp4a(static_cast<int>(w1b.z), x1.z, s1);
-                    s1 = __dp4a(static_cast<int>(w1b.w), x1.w, s1);
-                    acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    if (v1) {
+                        s1 = __dp4a(static_cast<int>(w1a.x), x0.x, s1);
+                        s1 = __dp4a(static_cast<int>(w1a.y), x0.y, s1);
+                        s1 = __dp4a(static_cast<int>(w1a.z), x0.z, s1);
+                        s1 = __dp4a(static_cast<int>(w1a.w), x0.w, s1);
+                    }
+
+                    int4 x1 = s_xq8_1[m][hlane];
+                    s0 = __dp4a(static_cast<int>(w0b.x), x1.x, s0);
+                    s0 = __dp4a(static_cast<int>(w0b.y), x1.y, s0);
+                    s0 = __dp4a(static_cast<int>(w0b.z), x1.z, s0);
+                    s0 = __dp4a(static_cast<int>(w0b.w), x1.w, s0);
+                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                    if (v1) {
+                        s1 = __dp4a(static_cast<int>(w1b.x), x1.x, s1);
+                        s1 = __dp4a(static_cast<int>(w1b.y), x1.y, s1);
+                        s1 = __dp4a(static_cast<int>(w1b.z), x1.z, s1);
+                        s1 = __dp4a(static_cast<int>(w1b.w), x1.w, s1);
+                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    if (m < m_cnt) {
+                        float xsc = s_xsc[m][hlane];
+                        int4 x0 = s_xq8_0[m][hlane];
+                        int s0 = 0;
+                        s0 = __dp4a(static_cast<int>(w0a.x), x0.x, s0);
+                        s0 = __dp4a(static_cast<int>(w0a.y), x0.y, s0);
+                        s0 = __dp4a(static_cast<int>(w0a.z), x0.z, s0);
+                        s0 = __dp4a(static_cast<int>(w0a.w), x0.w, s0);
+                        int s1 = 0;
+                        if (v1) {
+                            s1 = __dp4a(static_cast<int>(w1a.x), x0.x, s1);
+                            s1 = __dp4a(static_cast<int>(w1a.y), x0.y, s1);
+                            s1 = __dp4a(static_cast<int>(w1a.z), x0.z, s1);
+                            s1 = __dp4a(static_cast<int>(w1a.w), x0.w, s1);
+                        }
+
+                        int4 x1 = s_xq8_1[m][hlane];
+                        s0 = __dp4a(static_cast<int>(w0b.x), x1.x, s0);
+                        s0 = __dp4a(static_cast<int>(w0b.y), x1.y, s0);
+                        s0 = __dp4a(static_cast<int>(w0b.z), x1.z, s0);
+                        s0 = __dp4a(static_cast<int>(w0b.w), x1.w, s0);
+                        acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                        if (v1) {
+                            s1 = __dp4a(static_cast<int>(w1b.x), x1.x, s1);
+                            s1 = __dp4a(static_cast<int>(w1b.y), x1.y, s1);
+                            s1 = __dp4a(static_cast<int>(w1b.z), x1.z, s1);
+                            s1 = __dp4a(static_cast<int>(w1b.w), x1.w, s1);
+                            acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                        }
+                    }
                 }
             }
         }
@@ -670,19 +818,22 @@ void oracle_gemm_q8(
     }
 
     (void)x_sums;
-    for (int m = 0; m < m_cnt; ++m) {
-        float r0 = halfwarp_reduce_sum(acc0[m]);
-        float r1 = halfwarp_reduce_sum(acc1[m]);
-        if (hlane == 0) {
-            if (v0) {
-                size_t idx0 = (size_t)(m0 + m) * N + row0;
-                if (residual != nullptr) r0 += __half2float(residual[idx0]);
-                y[idx0] = __float2half(r0);
-            }
-            if (v1) {
-                size_t idx1 = (size_t)(m0 + m) * N + row1;
-                if (residual != nullptr) r1 += __half2float(residual[idx1]);
-                y[idx1] = __float2half(r1);
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < m_cnt) {
+            float r0 = halfwarp_reduce_sum(acc0[m]);
+            float r1 = halfwarp_reduce_sum(acc1[m]);
+            if (hlane == 0) {
+                if (v0) {
+                    size_t idx0 = (size_t)(m0 + m) * N + row0;
+                    if (residual != nullptr) r0 += __half2float(residual[idx0]);
+                    y[idx0] = __float2half(r0);
+                }
+                if (v1) {
+                    size_t idx1 = (size_t)(m0 + m) * N + row1;
+                    if (residual != nullptr) r1 += __half2float(residual[idx1]);
+                    y[idx1] = __float2half(r1);
+                }
             }
         }
     }
@@ -1186,7 +1337,7 @@ inline void oracle_launch_attn_decode(
     if (head_dim == 128 && gqa >= 4) {
         const int q_groups  = (gqa + 3) / 4;
         const int blocks_xy = batch * n_kv_heads * q_groups;
-        num_splits = (blocks_xy <= 8) ? 16 : ((blocks_xy <= 16) ? 8 : ((blocks_xy <= 32) ? 4 : ((blocks_xy <= 64) ? 2 : 1)));
+        num_splits = (blocks_xy <= 8) ? 16 : ((blocks_xy <= 16) ? 8 : ((blocks_xy <= 32) ? 4 : ((blocks_xy <= 128) ? 2 : 1)));
         if (num_splits > ATTN_MAX_SPLITS) num_splits = ATTN_MAX_SPLITS;
 
         dim3 sp_grid(n_kv_heads * q_groups, batch, num_splits);
