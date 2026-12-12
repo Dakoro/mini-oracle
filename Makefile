@@ -24,7 +24,7 @@ ifeq ($(USE_CUBLASLT),1)
 endif
 
 SRCS := src/main.cu
-HDRS := src/gguf_header.hpp src/kernels.cuh src/layer_graph.cuh src/parity.cuh
+HDRS := src/gguf_header.hpp src/phase_trace.cuh src/kernels.cuh src/layer_graph.cuh src/parity.cuh
 
 .PHONY: all clean test-parity
 

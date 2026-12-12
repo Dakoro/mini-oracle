@@ -1,5 +1,7 @@
 #pragma once
 
+#include "phase_trace.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -115,13 +117,15 @@ __global__ void oracle_sol_memcpy_read(
 }
 
 // 2. Fused RMSNorm
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_rmsnorm(
     const __half* __restrict__ x,
     const float*  __restrict__ gamma,
     __half*       __restrict__ out,
     int d_model,
-    float eps) {
+    float eps,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int m = blockIdx.x;
     const __half* xm = x + (size_t)m * d_model;
     __half* om = out + (size_t)m * d_model;
@@ -131,6 +135,7 @@ __global__ void oracle_rmsnorm(
     if constexpr (EnablePDL) {
         if (threadIdx.x < d_model) g0 = __ldg(&gamma[threadIdx.x]);
         pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
     }
 
     float sum_sq = 0.0f;
@@ -154,6 +159,7 @@ __global__ void oracle_rmsnorm(
     __syncthreads();
 
     // Release dependent kernel launch so downstream GEMV/Quant can prefetch weights during stores
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     const float inv_rms = smem[0];
@@ -171,6 +177,7 @@ __global__ void oracle_rmsnorm(
             om[i] = __float2half(v);
         }
     }
+    tracer.finish();
 }
 
 // 3. GEMV (regime n1): half-warp (16 lanes), adaptive 1 or 2 rows/half-warp, 128-bit uint4 x loads
@@ -192,7 +199,7 @@ __device__ __forceinline__ __half2 dot_q4_word_h2(
     return acc;
 }
 
-template <bool InjectBug = false, int RowsPerHW = 2, bool EnablePDL = false>
+template <bool InjectBug = false, int RowsPerHW = 2, bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_gemv_q4(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
@@ -200,7 +207,9 @@ __global__ void oracle_gemv_q4(
     const __half* __restrict__ residual,
     __half*       __restrict__ y,
     int N,
-    int K) {
+    int K,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int hlane = threadIdx.x & 15;
     const int hw    = threadIdx.x >> 4;
     const int nb    = K >> 5;
@@ -208,7 +217,7 @@ __global__ void oracle_gemv_q4(
 
     if constexpr (RowsPerHW == 1) {
         const int row = blockIdx.x * (blockDim.x >> 4) + hw;
-        if (row >= N) return;
+        if (row < N) {
 
         const uint4*  qs0 = qs     + (size_t)row * nb;
         const __half* sc0 = scales + (size_t)row * nb;
@@ -227,6 +236,7 @@ __global__ void oracle_gemv_q4(
                 pre_s0b = __ldg(&sc0[hlane + 16]);
             }
             pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
         }
 
         float acc = 0.0f;
@@ -305,11 +315,13 @@ __global__ void oracle_gemv_q4(
             acc = fmaf(f0.x + f0.y, s0, acc);
         }
 
+        tracer.mark_compute_done();
         pdl_trigger_launch_completion<EnablePDL>();
         acc = halfwarp_reduce_sum(acc);
         if (hlane == 0) {
             if (residual != nullptr) acc += __half2float(residual[row]);
             y[row] = __float2half(acc);
+        }
         }
     } else {
         const int row0 = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
@@ -334,6 +346,7 @@ __global__ void oracle_gemv_q4(
                 }
             }
             pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
         }
 
         float acc0 = 0.0f;
@@ -473,6 +486,7 @@ __global__ void oracle_gemv_q4(
             }
         }
 
+        tracer.mark_compute_done();
         pdl_trigger_launch_completion<EnablePDL>();
         acc0 = halfwarp_reduce_sum(acc0);
         acc1 = halfwarp_reduce_sum(acc1);
@@ -487,6 +501,7 @@ __global__ void oracle_gemv_q4(
             }
         }
     }
+    tracer.finish();
 }
 
 template <bool InjectBug>
@@ -507,7 +522,7 @@ __device__ __forceinline__ float dot_q8_word_h2(
     return acc;
 }
 
-template <bool InjectBug = false, bool EnablePDL = false>
+template <bool InjectBug = false, bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_gemv_q8(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
@@ -515,7 +530,9 @@ __global__ void oracle_gemv_q8(
     const __half* __restrict__ residual,
     __half*       __restrict__ y,
     int N,
-    int K) {
+    int K,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int hlane = threadIdx.x & 15;
     const int hw    = threadIdx.x >> 4;
     const int row0  = (blockIdx.x * (blockDim.x >> 4) + hw) * 2;
@@ -539,6 +556,7 @@ __global__ void oracle_gemv_q8(
             pre_s0  = __half2float(__ldg(&sc0[hlane]));
         }
         pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
     }
 
     float acc0 = 0.0f;
@@ -594,6 +612,7 @@ __global__ void oracle_gemv_q8(
         }
     }
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
     acc0 = halfwarp_reduce_sum(acc0);
     acc1 = halfwarp_reduce_sum(acc1);
@@ -607,6 +626,7 @@ __global__ void oracle_gemv_q8(
             y[row1] = __float2half(acc1);
         }
     }
+    tracer.finish();
 }
 
 template <bool InjectBug>
@@ -641,52 +661,59 @@ inline void oracle_launch_gemv(
 
 // 4. Tiled dp4a GEMM (regime n16 + fallback pp2048):
 //    SoA int4 shared memory (zero bank conflicts, 10.24 KB/block) + 2 rows/half-warp (6.7x fewer MIO loads)
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_quantize_x_q8(
     const __half* __restrict__ x,
     int8_t*       __restrict__ x_q8,
     float*        __restrict__ x_scales,
     int32_t*      __restrict__ x_sums,
     int M,
-    int K) {
+    int K,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int nb  = K >> 5;
     const int blk = blockIdx.x * blockDim.y + threadIdx.y;
     const int m   = blockIdx.y;
-    if (m >= M || blk >= nb) return;
+    if (m < M && blk < nb) {
+        const int lane = threadIdx.x;
+        const int idx  = (m * K) + (blk << 5) + lane;
 
-    const int lane = threadIdx.x;
-    const int idx  = (m * K) + (blk << 5) + lane;
+        if constexpr (EnablePDL) {
+            pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
+        }
 
-    pdl_grid_dependency_sync<EnablePDL>();
+        float v = __half2float(x[idx]);
 
-    float v = __half2float(x[idx]);
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        float d  = amax / 127.0f;
+        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rn(v * id);
+        q = max(-127, min(127, q));
+        x_q8[idx] = static_cast<int8_t>(q);
 
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        // Let downstream GEMM launch and prefetch first Q4/Q8 weight tile while qsum finishes
+        tracer.mark_compute_done();
+        pdl_trigger_launch_completion<EnablePDL>();
+
+        int qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+        }
+        if (lane == 0) {
+            x_scales[(size_t)m * nb + blk] = d;
+            x_sums[(size_t)m * nb + blk]   = qsum;
+        }
     }
-    float d  = amax / 127.0f;
-    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-    int q = __float2int_rn(v * id);
-    q = max(-127, min(127, q));
-    x_q8[idx] = static_cast<int8_t>(q);
-
-    // Let downstream GEMM launch and prefetch first Q4/Q8 weight tile while qsum finishes
-    pdl_trigger_launch_completion<EnablePDL>();
-
-    int qsum = q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
-    }
-    if (lane == 0) {
-        x_scales[(size_t)m * nb + blk] = d;
-        x_sums[(size_t)m * nb + blk]   = qsum;
-    }
+    tracer.finish();
 }
 
-template <bool InjectBug = false, bool EnablePDL = false>
+template <bool InjectBug = false, bool EnablePDL = false, bool EnableTrace = false>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __global__ __launch_bounds__(128, 6)
 #else
@@ -703,7 +730,9 @@ void oracle_gemm_q4(
     int M,
     int N,
     int K,
-    int ld_y) {
+    int ld_y,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int BM = 16;
     constexpr int KT = 16;
     constexpr int kBias = InjectBug ? 7 : 8;
@@ -742,6 +771,7 @@ void oracle_gemm_q4(
             }
         }
         pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
     }
 
     for (int kb = 0; kb < nb; kb += KT) {
@@ -762,6 +792,7 @@ void oracle_gemm_q4(
             }
         }
         __syncthreads();
+        if (kb == 0) tracer.mark_load_done();
 
         const int gb = kb + hlane;
         if (v0 && gb < nb) {
@@ -853,6 +884,7 @@ void oracle_gemm_q4(
         __syncthreads();
     }
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     #pragma unroll
@@ -874,9 +906,10 @@ void oracle_gemm_q4(
             }
         }
     }
+    tracer.finish();
 }
 
-template <bool InjectBug = false, bool EnablePDL = false>
+template <bool InjectBug = false, bool EnablePDL = false, bool EnableTrace = false>
 __global__ __launch_bounds__(128, 4)
 void oracle_gemm_q8(
     const uint4*   __restrict__ qs,
@@ -889,7 +922,9 @@ void oracle_gemm_q8(
     int M,
     int N,
     int K,
-    int ld_y) {
+    int ld_y,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int BM = 16;
     constexpr int KT = 16;
 
@@ -930,6 +965,7 @@ void oracle_gemm_q8(
             }
         }
         pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
     }
 
     for (int kb = 0; kb < nb; kb += KT) {
@@ -948,6 +984,7 @@ void oracle_gemm_q8(
             }
         }
         __syncthreads();
+        if (kb == 0) tracer.mark_load_done();
 
         const int gb = kb + hlane;
         if (v0 && gb < nb) {
@@ -1039,6 +1076,7 @@ void oracle_gemm_q8(
     }
 
     (void)x_sums;
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     #pragma unroll
@@ -1060,6 +1098,7 @@ void oracle_gemm_q8(
             }
         }
     }
+    tracer.finish();
 }
 
 template <bool InjectBug>
@@ -1093,63 +1132,71 @@ inline void oracle_launch_gemm(
 }
 
 // 5. Dequantize Q4_0 / Q8_0 -> FP16 scratch (for cuBLASLt Tensor Core pp2048)
-template <bool InjectBug = false>
+template <bool InjectBug = false, bool EnableTrace = false>
 __global__ void oracle_dequant_gemm_q4(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
     __half*       __restrict__ out_fp16,
-    size_t total_blocks) {
+    size_t total_blocks,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= total_blocks) return;
+    if (b < total_blocks) {
+        constexpr int kBias = InjectBug ? 7 : 8;
+        uint4 w = qs[b];
+        float s = __half2float(scales[b]);
+        __half* dst = out_fp16 + (b << 5);
 
-    constexpr int kBias = InjectBug ? 7 : 8;
-    uint4 w = qs[b];
-    float s = __half2float(scales[b]);
-    __half* dst = out_fp16 + (b << 5);
-
-    uint32_t words[4] = {w.x, w.y, w.z, w.w};
-    #pragma unroll
-    for (int wi = 0; wi < 4; ++wi) {
-        uint32_t wd = words[wi];
+        uint32_t words[4] = {w.x, w.y, w.z, w.w};
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int lo = static_cast<int>((wd >> (8 * j)) & 0xFu) - kBias;
-            int hi = static_cast<int>((wd >> (8 * j + 4)) & 0xFu) - kBias;
-            dst[wi * 4 + j]      = __float2half(static_cast<float>(lo) * s);
-            dst[16 + wi * 4 + j] = __float2half(static_cast<float>(hi) * s);
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t wd = words[wi];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int lo = static_cast<int>((wd >> (8 * j)) & 0xFu) - kBias;
+                int hi = static_cast<int>((wd >> (8 * j + 4)) & 0xFu) - kBias;
+                dst[wi * 4 + j]      = __float2half(static_cast<float>(lo) * s);
+                dst[16 + wi * 4 + j] = __float2half(static_cast<float>(hi) * s);
+            }
         }
     }
+    tracer.mark_compute_done();
+    tracer.finish();
 }
 
-template <bool InjectBug = false>
+template <bool InjectBug = false, bool EnableTrace = false>
 __global__ void oracle_dequant_gemm_q8(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
     __half*       __restrict__ out_fp16,
-    size_t total_blocks) {
+    size_t total_blocks,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= total_blocks) return;
+    if (b < total_blocks) {
+        uint4 w0 = qs[2 * b + 0];
+        uint4 w1 = qs[2 * b + 1];
+        float s  = __half2float(scales[b]);
+        if constexpr (InjectBug) s = -s;
+        __half* dst = out_fp16 + (b << 5);
 
-    uint4 w0 = qs[2 * b + 0];
-    uint4 w1 = qs[2 * b + 1];
-    float s  = __half2float(scales[b]);
-    if constexpr (InjectBug) s = -s;
-    __half* dst = out_fp16 + (b << 5);
-
-    uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-    #pragma unroll
-    for (int wi = 0; wi < 8; ++wi) {
-        uint32_t wd = words[wi];
+        uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int q = static_cast<int>(static_cast<int8_t>((wd >> (8 * j)) & 0xFFu));
-            dst[wi * 4 + j] = __float2half(static_cast<float>(q) * s);
+        for (int wi = 0; wi < 8; ++wi) {
+            uint32_t wd = words[wi];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int q = static_cast<int>(static_cast<int8_t>((wd >> (8 * j)) & 0xFFu));
+                dst[wi * 4 + j] = __float2half(static_cast<float>(q) * s);
+            }
         }
     }
+    tracer.mark_compute_done();
+    tracer.finish();
 }
 
 // 6. Split-Half NeoX RoPE + Contiguous FP16 KV-Cache Update
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_rope_kv_cache(
     const __half* __restrict__ qkv,
     __half*       __restrict__ q_out,
@@ -1162,59 +1209,66 @@ __global__ void oracle_rope_kv_cache(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    float rope_theta) {
-    const int h_idx = blockIdx.x;
-    const int tok   = blockIdx.y;
-    const int i     = threadIdx.x;
+    float rope_theta,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
+    const int h_idx  = blockIdx.x;
+    const int tok    = blockIdx.y;
+    const int i      = threadIdx.x;
     const int half_d = head_dim >> 1;
-    if (i >= half_d) return;
+    const int b      = tok / T_step;
+    if (i < half_d && b < batch) {
+        const int t   = tok - b * T_step;
+        const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
 
-    const int b   = tok / T_step;
-    if (b >= batch) return;
-    const int t   = tok - b * T_step;
-    const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
+        const int q_dim   = n_heads * head_dim;
+        const int kv_dim  = n_kv_heads * head_dim;
+        const int qkv_dim = q_dim + 2 * kv_dim;
 
-    const int q_dim   = n_heads * head_dim;
-    const int kv_dim  = n_kv_heads * head_dim;
-    const int qkv_dim = q_dim + 2 * kv_dim;
+        // Independent transcendental math executes before syncing on upstream QKV output
+        float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        float angle = static_cast<float>(pos) * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
 
-    // Independent transcendental math executes before syncing on upstream QKV output
-    float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
-    float angle = static_cast<float>(pos) * freq;
-    float c = cosf(angle);
-    float s = sinf(angle);
+        if constexpr (EnablePDL) {
+            pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
+        }
 
-    pdl_grid_dependency_sync<EnablePDL>();
+        const __half* src_tok = qkv + (size_t)tok * qkv_dim;
+        if (h_idx < n_heads) {
+            const __half* q_in = src_tok + h_idx * head_dim;
+            __half* q_dst      = q_out + (size_t)tok * q_dim + h_idx * head_dim;
+            float x0 = __half2float(q_in[i]);
+            float x1 = __half2float(q_in[i + half_d]);
+            tracer.mark_compute_done();
+            pdl_trigger_launch_completion<EnablePDL>();
+            q_dst[i]          = __float2half(x0 * c - x1 * s);
+            q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
+        } else {
+            const int kvh = h_idx - n_heads;
+            const __half* k_in = src_tok + q_dim + kvh * head_dim;
+            const __half* v_in = src_tok + q_dim + kv_dim + kvh * head_dim;
+            size_t kv_off = (((size_t)b * n_kv_heads + kvh) * max_seq + pos) * head_dim;
 
-    const __half* src_tok = qkv + (size_t)tok * qkv_dim;
-    if (h_idx < n_heads) {
-        const __half* q_in = src_tok + h_idx * head_dim;
-        __half* q_dst      = q_out + (size_t)tok * q_dim + h_idx * head_dim;
-        float x0 = __half2float(q_in[i]);
-        float x1 = __half2float(q_in[i + half_d]);
-        pdl_trigger_launch_completion<EnablePDL>();
-        q_dst[i]          = __float2half(x0 * c - x1 * s);
-        q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
-    } else {
-        const int kvh = h_idx - n_heads;
-        const __half* k_in = src_tok + q_dim + kvh * head_dim;
-        const __half* v_in = src_tok + q_dim + kv_dim + kvh * head_dim;
-        size_t kv_off = (((size_t)b * n_kv_heads + kvh) * max_seq + pos) * head_dim;
-
-        float x0 = __half2float(k_in[i]);
-        float x1 = __half2float(k_in[i + half_d]);
-        __half v0 = v_in[i];
-        __half v1 = v_in[i + half_d];
-        pdl_trigger_launch_completion<EnablePDL>();
-        k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
-        k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
-        v_cache[kv_off + i]          = v0;
-        v_cache[kv_off + i + half_d] = v1;
+            float x0 = __half2float(k_in[i]);
+            float x1 = __half2float(k_in[i + half_d]);
+            __half v0 = v_in[i];
+            __half v1 = v_in[i + half_d];
+            tracer.mark_compute_done();
+            pdl_trigger_launch_completion<EnablePDL>();
+            k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
+            k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
+            v_cache[kv_off + i]          = v0;
+            v_cache[kv_off + i + half_d] = v1;
+        }
     }
+    tracer.finish();
 }
 
 // 6b. Decoupled Q-only and KV-only RoPE kernels for --multistream 1 fork-join branches
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_rope_q(
     const __half* __restrict__ qkv,
     __half*       __restrict__ q_out,
@@ -1224,36 +1278,42 @@ __global__ void oracle_rope_q(
     int n_heads,
     int qkv_dim,
     int head_dim,
-    float rope_theta) {
+    float rope_theta,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int qh     = blockIdx.x;
     const int tok    = blockIdx.y;
     const int i      = threadIdx.x;
     const int half_d = head_dim >> 1;
-    if (i >= half_d || qh >= n_heads) return;
+    const int b      = tok / T_step;
+    if (i < half_d && qh < n_heads && b < batch) {
+        const int t   = tok - b * T_step;
+        const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
+        const int q_dim = n_heads * head_dim;
 
-    const int b = tok / T_step;
-    if (b >= batch) return;
-    const int t   = tok - b * T_step;
-    const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
-    const int q_dim = n_heads * head_dim;
+        float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        float angle = static_cast<float>(pos) * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
 
-    float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
-    float angle = static_cast<float>(pos) * freq;
-    float c = cosf(angle);
-    float s = sinf(angle);
+        if constexpr (EnablePDL) {
+            pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
+        }
 
-    pdl_grid_dependency_sync<EnablePDL>();
-
-    const __half* q_in = qkv + (size_t)tok * qkv_dim + qh * head_dim;
-    __half* q_dst      = q_out + (size_t)tok * q_dim + qh * head_dim;
-    float x0 = __half2float(q_in[i]);
-    float x1 = __half2float(q_in[i + half_d]);
-    pdl_trigger_launch_completion<EnablePDL>();
-    q_dst[i]          = __float2half(x0 * c - x1 * s);
-    q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
+        const __half* q_in = qkv + (size_t)tok * qkv_dim + qh * head_dim;
+        __half* q_dst      = q_out + (size_t)tok * q_dim + qh * head_dim;
+        float x0 = __half2float(q_in[i]);
+        float x1 = __half2float(q_in[i + half_d]);
+        tracer.mark_compute_done();
+        pdl_trigger_launch_completion<EnablePDL>();
+        q_dst[i]          = __float2half(x0 * c - x1 * s);
+        q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
+    }
+    tracer.finish();
 }
 
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_rope_kv_write(
     const __half* __restrict__ qkv,
     __half*       __restrict__ k_cache,
@@ -1265,42 +1325,48 @@ __global__ void oracle_rope_kv_write(
     int q_dim,
     int n_kv_heads,
     int head_dim,
-    float rope_theta) {
+    float rope_theta,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int kvh    = blockIdx.x;
     const int tok    = blockIdx.y;
     const int i      = threadIdx.x;
     const int half_d = head_dim >> 1;
-    if (i >= half_d || kvh >= n_kv_heads) return;
+    const int b      = tok / T_step;
+    if (i < half_d && kvh < n_kv_heads && b < batch) {
+        const int t   = tok - b * T_step;
+        const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
 
-    const int b = tok / T_step;
-    if (b >= batch) return;
-    const int t   = tok - b * T_step;
-    const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
+        const int kv_dim  = n_kv_heads * head_dim;
+        const int qkv_dim = q_dim + 2 * kv_dim;
 
-    const int kv_dim  = n_kv_heads * head_dim;
-    const int qkv_dim = q_dim + 2 * kv_dim;
+        float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        float angle = static_cast<float>(pos) * freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
 
-    float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
-    float angle = static_cast<float>(pos) * freq;
-    float c = cosf(angle);
-    float s = sinf(angle);
+        if constexpr (EnablePDL) {
+            pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
+        }
 
-    pdl_grid_dependency_sync<EnablePDL>();
+        const __half* src_tok = qkv + (size_t)tok * qkv_dim;
+        const __half* k_in    = src_tok + q_dim + kvh * head_dim;
+        const __half* v_in    = src_tok + q_dim + kv_dim + kvh * head_dim;
+        size_t kv_off = (((size_t)b * n_kv_heads + kvh) * max_seq + pos) * head_dim;
 
-    const __half* src_tok = qkv + (size_t)tok * qkv_dim;
-    const __half* k_in    = src_tok + q_dim + kvh * head_dim;
-    const __half* v_in    = src_tok + q_dim + kv_dim + kvh * head_dim;
-    size_t kv_off = (((size_t)b * n_kv_heads + kvh) * max_seq + pos) * head_dim;
-
-    float x0 = __half2float(k_in[i]);
-    float x1 = __half2float(k_in[i + half_d]);
-    __half v0 = v_in[i];
-    __half v1 = v_in[i + half_d];
-    pdl_trigger_launch_completion<EnablePDL>();
-    k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
-    k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
-    v_cache[kv_off + i]          = v0;
-    v_cache[kv_off + i + half_d] = v1;
+        float x0 = __half2float(k_in[i]);
+        float x1 = __half2float(k_in[i + half_d]);
+        __half v0 = v_in[i];
+        __half v1 = v_in[i + half_d];
+        tracer.mark_compute_done();
+        pdl_trigger_launch_completion<EnablePDL>();
+        k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
+        k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
+        v_cache[kv_off + i]          = v0;
+        v_cache[kv_off + i + half_d] = v1;
+    }
+    tracer.finish();
 }
 
 // 7. Register-Resident GQA FlashDecoding Split-KV Attention
@@ -1328,7 +1394,7 @@ __device__ __forceinline__ void load_vec_fp16(
     }
 }
 
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ __launch_bounds__(128, 8)
 void oracle_attn_decode_gqa128(
     const __half* __restrict__ q,
@@ -1343,7 +1409,9 @@ void oracle_attn_decode_gqa128(
     int n_heads,
     int n_kv_heads,
     int num_splits,
-    int q_groups) {
+    int q_groups,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int WARPS = 4;
     constexpr int QPW   = 4;
     constexpr int HD    = 128;
@@ -1369,7 +1437,10 @@ void oracle_attn_decode_gqa128(
         v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
 
     // Wait for upstream RoPE + KV-cache write before reading q and newest KV entry
-    pdl_grid_dependency_sync<EnablePDL>();
+    if constexpr (EnablePDL) {
+        pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
+    }
 
     __half2 q0[QPW], q1[QPW];
     float o0[QPW], o1[QPW], o2[QPW], o3[QPW];
@@ -1443,55 +1514,58 @@ void oracle_attn_decode_gqa128(
     }
     __syncthreads();
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     const int qi      = warp;
     const int q_local = q_grp * QPW + qi;
-    if (q_local >= gqa) return;
-    const int q_head  = kv_head * gqa + q_local;
+    if (q_local < gqa) {
+        const int q_head  = kv_head * gqa + q_local;
 
-    float m_all = -INFINITY;
-    #pragma unroll
-    for (int p = 0; p < WARPS; ++p) m_all = fmaxf(m_all, s_m[p][qi]);
+        float m_all = -INFINITY;
+        #pragma unroll
+        for (int p = 0; p < WARPS; ++p) m_all = fmaxf(m_all, s_m[p][qi]);
 
-    float l_all = 0.0f;
-    float w_sc[WARPS];
-    #pragma unroll
-    for (int p = 0; p < WARPS; ++p) {
-        w_sc[p] = (s_l[p][qi] > 0.0f) ? __expf(s_m[p][qi] - m_all) : 0.0f;
-        l_all += s_l[p][qi] * w_sc[p];
-    }
-
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    #pragma unroll
-    for (int p = 0; p < WARPS; ++p) {
-        float4 vp = s_o[p][qi][lane];
-        acc.x = fmaf(vp.x, w_sc[p], acc.x);
-        acc.y = fmaf(vp.y, w_sc[p], acc.y);
-        acc.z = fmaf(vp.z, w_sc[p], acc.z);
-        acc.w = fmaf(vp.w, w_sc[p], acc.w);
-    }
-
-    if (num_splits == 1) {
-        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        __half2 h0 = __floats2half2_rn(acc.x * inv_l, acc.y * inv_l);
-        __half2 h1 = __floats2half2_rn(acc.z * inv_l, acc.w * inv_l);
-        uint2 packed;
-        memcpy(&packed.x, &h0, sizeof(uint32_t));
-        memcpy(&packed.y, &h1, sizeof(uint32_t));
-        uint2* o_dst = reinterpret_cast<uint2*>(out_direct + ((size_t)b * n_heads + q_head) * HD);
-        o_dst[lane] = packed;
-    } else {
-        const size_t sp_idx = ((size_t)b * n_heads + q_head) * num_splits + sp;
-        if (lane == 0) {
-            split_m[sp_idx] = m_all;
-            split_l[sp_idx] = l_all;
+        float l_all = 0.0f;
+        float w_sc[WARPS];
+        #pragma unroll
+        for (int p = 0; p < WARPS; ++p) {
+            w_sc[p] = (s_l[p][qi] > 0.0f) ? __expf(s_m[p][qi] - m_all) : 0.0f;
+            l_all += s_l[p][qi] * w_sc[p];
         }
-        reinterpret_cast<float4*>(split_o + sp_idx * HD)[lane] = acc;
+
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int p = 0; p < WARPS; ++p) {
+            float4 vp = s_o[p][qi][lane];
+            acc.x = fmaf(vp.x, w_sc[p], acc.x);
+            acc.y = fmaf(vp.y, w_sc[p], acc.y);
+            acc.z = fmaf(vp.z, w_sc[p], acc.z);
+            acc.w = fmaf(vp.w, w_sc[p], acc.w);
+        }
+
+        if (num_splits == 1) {
+            float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+            __half2 h0 = __floats2half2_rn(acc.x * inv_l, acc.y * inv_l);
+            __half2 h1 = __floats2half2_rn(acc.z * inv_l, acc.w * inv_l);
+            uint2 packed;
+            memcpy(&packed.x, &h0, sizeof(uint32_t));
+            memcpy(&packed.y, &h1, sizeof(uint32_t));
+            uint2* o_dst = reinterpret_cast<uint2*>(out_direct + ((size_t)b * n_heads + q_head) * HD);
+            o_dst[lane] = packed;
+        } else {
+            const size_t sp_idx = ((size_t)b * n_heads + q_head) * num_splits + sp;
+            if (lane == 0) {
+                split_m[sp_idx] = m_all;
+                split_l[sp_idx] = l_all;
+            }
+            reinterpret_cast<float4*>(split_o + sp_idx * HD)[lane] = acc;
+        }
     }
+    tracer.finish();
 }
 
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_attn_decode_split(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -1504,7 +1578,9 @@ __global__ void oracle_attn_decode_split(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    int num_splits) {
+    int num_splits,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int WARPS = 4;
     constexpr int MAX_E = 8;
 
@@ -1526,7 +1602,10 @@ __global__ void oracle_attn_decode_split(
     const __half* k_base = k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
     const __half* v_base = v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
 
-    pdl_grid_dependency_sync<EnablePDL>();
+    if constexpr (EnablePDL) {
+        pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
+    }
 
     float q_reg[MAX_E];
     float o_reg[MAX_E];
@@ -1575,6 +1654,7 @@ __global__ void oracle_attn_decode_split(
     }
     __syncthreads();
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     if (warp == 0) {
@@ -1600,9 +1680,10 @@ __global__ void oracle_attn_decode_split(
             o_dst[d] = sum;
         }
     }
+    tracer.finish();
 }
 
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_attn_decode_reduce(
     const float* __restrict__ split_m,
     const float* __restrict__ split_l,
@@ -1610,15 +1691,18 @@ __global__ void oracle_attn_decode_reduce(
     __half*      __restrict__ out,
     int n_heads,
     int head_dim,
-    int num_splits) {
+    int num_splits,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     const int q_head = blockIdx.x;
     const int b      = blockIdx.y;
     const int d      = threadIdx.x;
-    if (d >= head_dim) return;
-
     const size_t base = ((size_t)b * n_heads + q_head) * num_splits;
 
-    pdl_grid_dependency_sync<EnablePDL>();
+    if constexpr (EnablePDL) {
+        pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
+    }
 
     __shared__ float s_w[ATTN_MAX_SPLITS];
     if (d < 32) {
@@ -1641,16 +1725,20 @@ __global__ void oracle_attn_decode_reduce(
     }
     __syncthreads();
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
-    float o_val = 0.0f;
-    for (int s = 0; s < num_splits; ++s) {
-        float w = s_w[s];
-        if (w > 0.0f) {
-            o_val = fmaf(split_o[(base + s) * head_dim + d], w, o_val);
+    if (d < head_dim) {
+        float o_val = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            float w = s_w[s];
+            if (w > 0.0f) {
+                o_val = fmaf(split_o[(base + s) * head_dim + d], w, o_val);
+            }
         }
+        out[((size_t)b * n_heads + q_head) * head_dim + d] = __float2half(o_val);
     }
-    out[((size_t)b * n_heads + q_head) * head_dim + d] = __float2half(o_val);
+    tracer.finish();
 }
 
 inline void oracle_launch_attn_decode(
@@ -1704,7 +1792,7 @@ inline void oracle_launch_attn_decode(
 }
 
 // 8. Causal GQA Prefill Attention (regime pp2048)
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_attn_prefill(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -1714,7 +1802,9 @@ __global__ void oracle_attn_prefill(
     int max_seq,
     int n_heads,
     int n_kv_heads,
-    int head_dim) {
+    int head_dim,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int WARPS = 4;
     constexpr int TK    = 16;
     constexpr int MAX_E = 8;
@@ -1737,7 +1827,10 @@ __global__ void oracle_attn_prefill(
     const __half* k_base = k_cache + (size_t)kv_head * max_seq * head_dim;
     const __half* v_base = v_cache + (size_t)kv_head * max_seq * head_dim;
 
-    pdl_grid_dependency_sync<EnablePDL>();
+    if constexpr (EnablePDL) {
+        pdl_grid_dependency_sync<EnablePDL>();
+        tracer.mark_wait_done();
+    }
 
     float q_reg[MAX_E];
     float o_reg[MAX_E];
@@ -1795,6 +1888,7 @@ __global__ void oracle_attn_prefill(
         __syncthreads();
     }
 
+    tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
     if (q_pos < T) {
@@ -1804,29 +1898,37 @@ __global__ void oracle_attn_prefill(
             o_dst[lane + (e << 5)] = __float2half(o_reg[e] * inv_l);
         }
     }
+    tracer.finish();
 }
 
 // 9. Fused SwiGLU
-template <bool EnablePDL = false>
+template <bool EnablePDL = false, bool EnableTrace = false>
 __global__ void oracle_swiglu(
     const __half* __restrict__ gate_up,
     __half*       __restrict__ out,
     int M,
-    int d_ff) {
+    int d_ff,
+    PhaseTraceRecord* trace_out = nullptr) {
+    CtaTracer<EnableTrace> tracer(trace_out);
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = M * d_ff;
-    if (idx >= total) return;
+    if (idx < total) {
+        int m = idx / d_ff;
+        int i = idx - m * d_ff;
 
-    int m = idx / d_ff;
-    int i = idx - m * d_ff;
+        if constexpr (EnablePDL) {
+            pdl_grid_dependency_sync<EnablePDL>();
+            tracer.mark_wait_done();
+        }
 
-    pdl_grid_dependency_sync<EnablePDL>();
-
-    float g = __half2float(gate_up[(size_t)m * (2 * d_ff) + i]);
-    float u = __half2float(gate_up[(size_t)m * (2 * d_ff) + d_ff + i]);
-    float silu = g / (1.0f + expf(-g));
-    pdl_trigger_launch_completion<EnablePDL>();
-    out[idx] = __float2half(silu * u);
+        float g = __half2float(gate_up[(size_t)m * (2 * d_ff) + i]);
+        float u = __half2float(gate_up[(size_t)m * (2 * d_ff) + d_ff + i]);
+        float silu = g / (1.0f + expf(-g));
+        tracer.mark_compute_done();
+        pdl_trigger_launch_completion<EnablePDL>();
+        out[idx] = __float2half(silu * u);
+    }
+    tracer.finish();
 }
 
 // 10. Device-side position stepper & Checksum sink

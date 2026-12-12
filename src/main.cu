@@ -33,6 +33,8 @@ struct CliOpts {
     bool        skip_parity = false;
     bool        inject_bug  = false;
     std::string json_out    = "";
+    std::string trace_phases_path = "";
+    int         trace_layer       = 0;
 };
 
 static inline size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
@@ -328,7 +330,9 @@ static void print_usage(const char* prog) {
         "  --skip-sol                               Skip startup streaming memory benchmark\n"
         "  --skip-parity                            Skip parity gate (for ncu profiling)\n"
         "  --inject-bug                             Corrupt dequantization (negative test)\n"
-        "  --json-out <path>                        Write structured JSON report\n",
+        "  --json-out <path>                        Write structured JSON report\n"
+        "  --trace-phases <path.json>               Run separate 1-step GPU %%globaltimer diagnostic trace\n"
+        "  --trace-layer <idx>                      Layer index to instrument with --trace-phases (default: 0)\n",
         prog);
 }
 
@@ -384,6 +388,8 @@ static CliOpts parse_cli(int argc, char** argv) {
         else if (a == "--skip-parity")   o.skip_parity = true;
         else if (a == "--inject-bug")    o.inject_bug = true;
         else if (a == "--json-out")      o.json_out = need_val();
+        else if (a == "--trace-phases")  o.trace_phases_path = need_val();
+        else if (a == "--trace-layer")   o.trace_layer = std::atoi(need_val().c_str());
         else { std::fprintf(stderr, "Unknown option: %s\n", a.c_str()); std::exit(1); }
     }
     if (o.batch <= 0)  o.batch = (o.regime == Regime::N16) ? 16 : 1;
@@ -439,6 +445,14 @@ int main(int argc, char** argv) {
     const char* quant_str  = (opts.qtype == QuantType::Q4_0) ? "q4_0" : "q8_0";
     const char* regime_str = (opts.regime == Regime::N1) ? "n1"
                            : (opts.regime == Regime::N16) ? "n16" : "pp2048";
+
+    if (!opts.trace_phases_path.empty() && (opts.trace_layer < 0 || opts.trace_layer >= cfg.n_layers)) {
+        std::fprintf(stderr, "Invalid --trace-layer %d (model has %d layers, valid 0..%d)\n",
+                     opts.trace_layer, cfg.n_layers, cfg.n_layers - 1);
+        CUDA_CHECK(cudaStreamDestroy(aux_stream));
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return 1;
+    }
 
     // 3. Mandatory numerical parity gate (anti-reward-hacking)
     ParityResult parity{};
@@ -764,6 +778,78 @@ int main(int argc, char** argv) {
            << "  \"vram_mb\": " << vram_mb << ",\n"
            << "  \"checksum\": " << checksum << "\n"
            << "}\n";
+    }
+
+    // 8. Optional separate 1-step GPU %globaltimer diagnostic pass (never alters benchmark metrics)
+    if (!opts.trace_phases_path.empty()) {
+        std::fprintf(
+            stderr,
+            "WARNING: --trace-phases runs a separate 1-step instrumented diagnostic pass (layer %d); "
+            "trace timings are for causal bottleneck diagnosis, NOT throughput scoring.\n",
+            opts.trace_layer);
+
+        PhaseTraceRecorder recorder{};
+        recorder.allocate(estimate_layer_trace_records(cfg, opts.batch, T_step, is_prefill));
+
+        ExplicitGraphResult tgr = build_explicit_pass_graph<false>(
+            cfg, layers.data(), cfg.n_layers, ws,
+            opts.batch, T_step, max_seq, opts.ctx, opts.steps,
+            is_prefill, gopts, false, aux_stream, opts.trace_layer, &recorder);
+
+        cudaGraphExec_t t_exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&t_exec, tgr.graph, nullptr, nullptr, 0));
+
+        // 1 warm pass followed by 1 cleanly timed diagnostic pass
+        CUDA_CHECK(cudaMemcpyAsync(ws.d_pos, &init_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaGraphLaunch(t_exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        recorder.reset_device(stream);
+        CUDA_CHECK(cudaMemcpyAsync(ws.d_pos, &init_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        cudaEvent_t tev0, tev1;
+        CUDA_CHECK(cudaEventCreate(&tev0));
+        CUDA_CHECK(cudaEventCreate(&tev1));
+        CUDA_CHECK(cudaEventRecord(tev0, stream));
+        CUDA_CHECK(cudaGraphLaunch(t_exec, stream));
+        CUDA_CHECK(cudaEventRecord(tev1, stream));
+        CUDA_CHECK(cudaEventSynchronize(tev1));
+        float trace_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&trace_ms, tev0, tev1));
+        CUDA_CHECK(cudaEventDestroy(tev0));
+        CUDA_CHECK(cudaEventDestroy(tev1));
+
+        std::vector<PhaseTraceRecord> host_recs(recorder.used);
+        if (recorder.used > 0) {
+            CUDA_CHECK(cudaMemcpy(
+                host_recs.data(), recorder.d_buf,
+                recorder.used * sizeof(PhaseTraceRecord), cudaMemcpyDeviceToHost));
+        }
+
+        PhaseTraceMeta tmeta{};
+        tmeta.arch               = arch_str;
+        tmeta.gpu_name           = prop.name;
+        tmeta.profile            = opts.gguf_path.empty() ? opts.profile : cfg.name;
+        tmeta.quant              = quant_str;
+        tmeta.regime             = regime_str;
+        tmeta.graph_mode         = opts.use_graph ? graph_mode_str : "no_graph";
+        tmeta.pdl_active         = gopts.pdl_active;
+        tmeta.multistream_active = gopts.multistream;
+        tmeta.layer_idx          = opts.trace_layer;
+        tmeta.num_sms            = prop.multiProcessorCount;
+        tmeta.step_wall_us       = static_cast<double>(trace_ms) * 1000.0;
+        tmeta.rank               = 0;
+
+        bool wrote_ok = write_phase_trace_json(opts.trace_phases_path, tmeta, recorder, host_recs);
+        CUDA_CHECK(cudaGraphExecDestroy(t_exec));
+        CUDA_CHECK(cudaGraphDestroy(tgr.graph));
+        recorder.free_device();
+
+        if (!wrote_ok) {
+            return 2;
+        }
+        std::printf("METRIC_TRACE_PHASES:    %s (layer=%d, nodes=%zu, ctas=%zu, diagnostic_only=1)\n",
+                    opts.trace_phases_path.c_str(), opts.trace_layer,
+                    recorder.nodes.size(), recorder.used);
     }
 
     // Cleanup
