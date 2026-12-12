@@ -714,11 +714,7 @@ __global__ void oracle_quantize_x_q8(
 }
 
 template <bool InjectBug = false, bool EnablePDL = false, bool EnableTrace = false>
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-__global__ __launch_bounds__(128, 6)
-#else
-__global__ __launch_bounds__(128, 4)
-#endif
+__global__ __launch_bounds__(128, EnableTrace ? 4 : 6)
 void oracle_gemm_q4(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
@@ -830,6 +826,24 @@ void oracle_gemm_q4(
                     float   xsc  = __uint_as_float(xm.x);
                     int32_t init = static_cast<int32_t>(xm.y);
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+                    int4 x0 = s_xq8_0[m][hlane];
+                    int4 x1 = s_xq8_1[m][hlane];
+                    int s0 = init;
+                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
+                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
+                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
+                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                    if (v1) {
+                        int s1 = init;
+                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
+                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
+                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    }
+#else
                     int4 x0 = s_xq8_0[m][hlane];
                     int s0 = init;
                     s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
@@ -849,8 +863,33 @@ void oracle_gemm_q4(
                         s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
                         acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
                     }
+#endif
                 }
             } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+                for (int m = 0; m < m_cnt; ++m) {
+                    uint2 xm = s_xmeta[m][hlane];
+                    float   xsc  = __uint_as_float(xm.x);
+                    int32_t init = static_cast<int32_t>(xm.y);
+
+                    int4 x0 = s_xq8_0[m][hlane];
+                    int4 x1 = s_xq8_1[m][hlane];
+                    int s0 = init;
+                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
+                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
+                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
+                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
+                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
+                    if (v1) {
+                        int s1 = init;
+                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
+                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
+                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
+                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
+                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
+                    }
+                }
+#else
                 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
                     if (m < m_cnt) {
@@ -879,6 +918,7 @@ void oracle_gemm_q4(
                         }
                     }
                 }
+#endif
             }
         }
         __syncthreads();
@@ -887,6 +927,24 @@ void oracle_gemm_q4(
     tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+    for (int m = 0; m < m_cnt; ++m) {
+        float r0 = halfwarp_reduce_sum(acc0[m]);
+        float r1 = halfwarp_reduce_sum(acc1[m]);
+        if (hlane == 0) {
+            if (v0) {
+                size_t idx0 = (size_t)(m0 + m) * ld_y + row0;
+                if (residual != nullptr) r0 += __half2float(residual[idx0]);
+                y[idx0] = __float2half(r0);
+            }
+            if (v1) {
+                size_t idx1 = (size_t)(m0 + m) * ld_y + row1;
+                if (residual != nullptr) r1 += __half2float(residual[idx1]);
+                y[idx1] = __float2half(r1);
+            }
+        }
+    }
+#else
     #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < m_cnt) {
@@ -906,11 +964,12 @@ void oracle_gemm_q4(
             }
         }
     }
+#endif
     tracer.finish();
 }
 
 template <bool InjectBug = false, bool EnablePDL = false, bool EnableTrace = false>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, EnableTrace ? 4 : 6)
 void oracle_gemm_q8(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
@@ -969,7 +1028,7 @@ void oracle_gemm_q8(
     }
 
     for (int kb = 0; kb < nb; kb += KT) {
-        #pragma unroll
+        #pragma unroll 1
         for (int idx = tid; idx < BM * KT; idx += 128) {
             int lm = idx >> 4;
             int lb = idx & 15;
