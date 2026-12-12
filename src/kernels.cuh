@@ -730,241 +730,210 @@ void oracle_gemm_q4(
     PhaseTraceRecord* trace_out = nullptr) {
     CtaTracer<EnableTrace> tracer(trace_out);
     constexpr int BM = 16;
-    constexpr int KT = 16;
+    constexpr int KT = 8;  // 8 Q4_0 blocks = 128 B contiguous cache line per row (100% coalesced)
     constexpr int kBias = InjectBug ? 7 : 8;
 
-    const int tid   = threadIdx.x;
-    const int hlane = tid & 15;
-    const int hw    = tid >> 4;  // 8 half-warps -> 16 output rows/block
-    const int row0  = (blockIdx.x * 8 + hw) * 2;
-    const int row1  = row0 + 1;
-    const bool v0   = (row0 < N);
-    const bool v1   = (row1 < N);
-    const int m0    = blockIdx.y * BM;
-    const int m_cnt = min(BM, M - m0);
-    const int nb    = K >> 5;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;   // 0..3
+    const int lane   = tid & 31;   // 0..31
+    const int g      = lane >> 2;  // 0..7 (groupID)
+    const int t      = lane & 3;   // 0..3 (threadID_in_group)
+    const int warp_n = warp & 1;   // 0: rows 0..7, 1: rows 8..15
+    const int warp_k = warp >> 1;  // 0: even k (0,2,4,6), 1: odd k (1,3,5,7)
 
-    // SoA layout: each int4 load across hlane=0..15 hits 32 distinct banks (0 bank conflicts)
-    __shared__ int4  s_xq8_0[BM][KT];
-    __shared__ int4  s_xq8_1[BM][KT];
-    __shared__ uint2 s_xmeta[BM][KT];  // {float_as_uint(scale), (uint32_t)qsum}
+    const int blk_row0 = blockIdx.x * 16;
+    const int row_base = blk_row0 + warp_n * 8;
+    const int m0       = blockIdx.y * BM;
+    const int m_cnt    = min(BM, M - m0);
+    const int nb       = K >> 5;
 
-    float acc0[BM];
-    float acc1[BM];
-    #pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        acc0[m] = 0.0f;
-        acc1[m] = 0.0f;
+    // 2-stage double-buffered SoA staging (~15.6 KB total -> 6 blk/SM on sm_89/sm_121):
+    // Stride 17*4 = 68 words (68 % 32 == 4) gives ZERO bank conflicts on both STS.128 stores
+    // across lk=0..7 and LDS.32 MMA loads across lane=0..31.
+    __shared__ uint32_t s_w[2][KT][17][4];
+    __shared__ __half   s_ws[2][KT][16];
+    __shared__ uint32_t s_x0[2][KT][17][4];
+    __shared__ uint32_t s_x1[2][KT][17][4];
+    __shared__ uint2    s_xmeta[2][KT][16];  // {float_as_uint(scale), (uint32_t)(-kBias * qsum)}
+
+    // 128 threads = 16 rows x 8 K-blocks -> 1 single coalesced uint4/int4 load per thread
+    const int lr    = tid >> 3;  // 0..15 (row or m)
+    const int lk    = tid & 7;   // 0..7  (consecutive K-block within tile -> 128B coalesced)
+    const int grow  = blk_row0 + lr;
+    const bool v_wr = (grow < N);
+    const int gm    = m0 + lr;
+    const bool v_xm = (lr < m_cnt);
+
+    const size_t w_base = (size_t)grow * nb;
+    const size_t x_base = (size_t)gm * nb;
+
+    // Prologue: load tile kb=0 into stage 0 (also serves as PDL weight prefetch)
+    uint4  w_reg  = make_uint4(0u, 0u, 0u, 0u);
+    __half ws_reg = __float2half(0.0f);
+    if (v_wr && lk < nb) {
+        w_reg  = __ldg(&qs[w_base + lk]);
+        ws_reg = __ldg(&scales[w_base + lk]);
     }
-
     if constexpr (EnablePDL) {
-        if (v0 && hlane < nb) {
-            pdl_prefetch_l1<EnablePDL>(&qs[(size_t)row0 * nb + hlane]);
-            pdl_prefetch_l1<EnablePDL>(&scales[(size_t)row0 * nb + hlane]);
-            if (v1) {
-                pdl_prefetch_l1<EnablePDL>(&qs[(size_t)row1 * nb + hlane]);
-                pdl_prefetch_l1<EnablePDL>(&scales[(size_t)row1 * nb + hlane]);
-            }
-        }
         pdl_grid_dependency_sync<EnablePDL>();
         tracer.mark_wait_done();
     }
 
-    for (int kb = 0; kb < nb; kb += KT) {
-        #pragma unroll
-        for (int idx = tid; idx < BM * KT; idx += 128) {
-            int lm = idx >> 4;
-            int lb = idx & 15;
-            int gm = m0 + lm;
-            int gb = kb + lb;
-            if (lm < m_cnt && gb < nb) {
-                const int4* src = reinterpret_cast<const int4*>(
-                    x_q8_i32 + ((size_t)gm * nb + gb) * 8);
-                s_xq8_0[lm][lb] = __ldg(&src[0]);
-                s_xq8_1[lm][lb] = __ldg(&src[1]);
-                float sc   = __ldg(&x_scales[(size_t)gm * nb + gb]);
-                int32_t sm = -kBias * __ldg(&x_sums[(size_t)gm * nb + gb]);
-                s_xmeta[lm][lb] = make_uint2(__float_as_uint(sc), static_cast<uint32_t>(sm));
-            }
-        }
-        __syncthreads();
-        if (kb == 0) tracer.mark_load_done();
-
-        const int gb = kb + hlane;
-        if (v0 && gb < nb) {
-            uint4 wq0 = __ldg(&qs[(size_t)row0 * nb + gb]);
-            float ws0 = __half2float(__ldg(&scales[(size_t)row0 * nb + gb]));
-            int a0 = static_cast<int>(wq0.x & 0x0F0F0F0Fu);
-            int a1 = static_cast<int>(wq0.y & 0x0F0F0F0Fu);
-            int a2 = static_cast<int>(wq0.z & 0x0F0F0F0Fu);
-            int a3 = static_cast<int>(wq0.w & 0x0F0F0F0Fu);
-            int a4 = static_cast<int>((wq0.x >> 4) & 0x0F0F0F0Fu);
-            int a5 = static_cast<int>((wq0.y >> 4) & 0x0F0F0F0Fu);
-            int a6 = static_cast<int>((wq0.z >> 4) & 0x0F0F0F0Fu);
-            int a7 = static_cast<int>((wq0.w >> 4) & 0x0F0F0F0Fu);
-
-            uint4 wq1{};
-            float ws1 = 0.0f;
-            int b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
-            if (v1) {
-                wq1 = __ldg(&qs[(size_t)row1 * nb + gb]);
-                ws1 = __half2float(__ldg(&scales[(size_t)row1 * nb + gb]));
-                b0 = static_cast<int>(wq1.x & 0x0F0F0F0Fu);
-                b1 = static_cast<int>(wq1.y & 0x0F0F0F0Fu);
-                b2 = static_cast<int>(wq1.z & 0x0F0F0F0Fu);
-                b3 = static_cast<int>(wq1.w & 0x0F0F0F0Fu);
-                b4 = static_cast<int>((wq1.x >> 4) & 0x0F0F0F0Fu);
-                b5 = static_cast<int>((wq1.y >> 4) & 0x0F0F0F0Fu);
-                b6 = static_cast<int>((wq1.z >> 4) & 0x0F0F0F0Fu);
-                b7 = static_cast<int>((wq1.w >> 4) & 0x0F0F0F0Fu);
-            }
-
-            if (m_cnt == BM) {
-                #pragma unroll
-                for (int m = 0; m < BM; ++m) {
-                    uint2 xm = s_xmeta[m][hlane];
-                    float   xsc  = __uint_as_float(xm.x);
-                    int32_t init = static_cast<int32_t>(xm.y);
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
-                    int4 x0 = s_xq8_0[m][hlane];
-                    int4 x1 = s_xq8_1[m][hlane];
-                    int s0 = init;
-                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
-                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
-                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
-                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
-                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-                    if (v1) {
-                        int s1 = init;
-                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
-                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
-                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
-                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
-                    }
-#else
-                    int4 x0 = s_xq8_0[m][hlane];
-                    int s0 = init;
-                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
-                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
-                    int s1 = init;
-                    if (v1) {
-                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
-                    }
-
-                    int4 x1 = s_xq8_1[m][hlane];
-                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
-                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
-                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-                    if (v1) {
-                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
-                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
-                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
-                    }
-#endif
-                }
-            } else {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
-                for (int m = 0; m < m_cnt; ++m) {
-                    uint2 xm = s_xmeta[m][hlane];
-                    float   xsc  = __uint_as_float(xm.x);
-                    int32_t init = static_cast<int32_t>(xm.y);
-
-                    int4 x0 = s_xq8_0[m][hlane];
-                    int4 x1 = s_xq8_1[m][hlane];
-                    int s0 = init;
-                    s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
-                    s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
-                    s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
-                    s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
-                    acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-                    if (v1) {
-                        int s1 = init;
-                        s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                        s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
-                        s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
-                        s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
-                        acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
-                    }
-                }
-#else
-                #pragma unroll
-                for (int m = 0; m < BM; ++m) {
-                    if (m < m_cnt) {
-                        uint2 xm = s_xmeta[m][hlane];
-                        float   xsc  = __uint_as_float(xm.x);
-                        int32_t init = static_cast<int32_t>(xm.y);
-
-                        int4 x0 = s_xq8_0[m][hlane];
-                        int s0 = init;
-                        s0 = __dp4a(a0, x0.x, s0); s0 = __dp4a(a1, x0.y, s0);
-                        s0 = __dp4a(a2, x0.z, s0); s0 = __dp4a(a3, x0.w, s0);
-                        int s1 = init;
-                        if (v1) {
-                            s1 = __dp4a(b0, x0.x, s1); s1 = __dp4a(b1, x0.y, s1);
-                            s1 = __dp4a(b2, x0.z, s1); s1 = __dp4a(b3, x0.w, s1);
-                        }
-
-                        int4 x1 = s_xq8_1[m][hlane];
-                        s0 = __dp4a(a4, x1.x, s0); s0 = __dp4a(a5, x1.y, s0);
-                        s0 = __dp4a(a6, x1.z, s0); s0 = __dp4a(a7, x1.w, s0);
-                        acc0[m] = fmaf(static_cast<float>(s0), ws0 * xsc, acc0[m]);
-                        if (v1) {
-                            s1 = __dp4a(b4, x1.x, s1); s1 = __dp4a(b5, x1.y, s1);
-                            s1 = __dp4a(b6, x1.z, s1); s1 = __dp4a(b7, x1.w, s1);
-                            acc1[m] = fmaf(static_cast<float>(s1), ws1 * xsc, acc1[m]);
-                        }
-                    }
-                }
-#endif
-            }
-        }
-        __syncthreads();
+    int4  x0_reg = make_int4(0, 0, 0, 0);
+    int4  x1_reg = make_int4(0, 0, 0, 0);
+    uint2 xm_reg = make_uint2(0u, 0u);
+    if (v_xm && lk < nb) {
+        size_t xidx = x_base + lk;
+        const int4* src = reinterpret_cast<const int4*>(x_q8_i32 + (xidx << 3));
+        x0_reg = __ldg(&src[0]);
+        x1_reg = __ldg(&src[1]);
+        float   sc = __ldg(&x_scales[xidx]);
+        int32_t sm = -kBias * __ldg(&x_sums[xidx]);
+        xm_reg = make_uint2(__float_as_uint(sc), static_cast<uint32_t>(sm));
     }
+
+    reinterpret_cast<uint4*>(s_w[0][lk][lr])[0]  = w_reg;
+    s_ws[0][lk][lr]                              = ws_reg;
+    reinterpret_cast<int4*>(s_x0[0][lk][lr])[0]  = x0_reg;
+    reinterpret_cast<int4*>(s_x1[0][lk][lr])[0]  = x1_reg;
+    s_xmeta[0][lk][lr]                           = xm_reg;
+    __syncthreads();
+    tracer.mark_load_done();
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const int n0 = 2 * t;
+    const int n1 = n0 + 1;
+    const int r_mma = warp_n * 8 + g;
+    int buf = 0;
+
+    for (int kb = 0; kb < nb; kb += KT) {
+        const int kb_next = kb + KT;
+        const bool has_next = (kb_next < nb);
+
+        // Issue next tile DRAM + L2 loads into registers BEFORE Tensor Core MMA loop
+        w_reg  = make_uint4(0u, 0u, 0u, 0u);
+        ws_reg = __float2half(0.0f);
+        x0_reg = make_int4(0, 0, 0, 0);
+        x1_reg = make_int4(0, 0, 0, 0);
+        xm_reg = make_uint2(0u, 0u);
+        if (has_next) {
+            const int gb_n = kb_next + lk;
+            if (v_wr && gb_n < nb) {
+                w_reg  = __ldg(&qs[w_base + gb_n]);
+                ws_reg = __ldg(&scales[w_base + gb_n]);
+            }
+            if (v_xm && gb_n < nb) {
+                size_t xidx = x_base + gb_n;
+                const int4* src = reinterpret_cast<const int4*>(x_q8_i32 + (xidx << 3));
+                x0_reg = __ldg(&src[0]);
+                x1_reg = __ldg(&src[1]);
+                float   sc = __ldg(&x_scales[xidx]);
+                int32_t sm = -kBias * __ldg(&x_sums[xidx]);
+                xm_reg = make_uint2(__float_as_uint(sc), static_cast<uint32_t>(sm));
+            }
+        }
+
+        // Compute current tile on INT8 Tensor Cores while next tile loads are in flight
+        #pragma unroll
+        for (int k = warp_k; k < KT; k += 2) {
+            uint32_t w  = s_w[buf][k][r_mma][t];
+            uint32_t b0 = w & 0x0F0F0F0Fu;
+            uint32_t b1 = (w >> 4) & 0x0F0F0F0Fu;
+
+            uint32_t a0 = s_x0[buf][k][g][t];
+            uint32_t a1 = s_x0[buf][k][g + 8][t];
+            uint32_t a2 = s_x1[buf][k][g][t];
+            uint32_t a3 = s_x1[buf][k][g + 8][t];
+
+            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+                "{%0, %1, %2, %3}, "
+                "{%4, %5, %6, %7}, "
+                "{%8, %9}, "
+                "{%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                  "r"(b0), "r"(b1),
+                  "r"(0), "r"(0), "r"(0), "r"(0));
+
+            float ws_n0 = __half2float(s_ws[buf][k][warp_n * 8 + n0]);
+            float ws_n1 = __half2float(s_ws[buf][k][warp_n * 8 + n1]);
+            uint2 xm_lo = s_xmeta[buf][k][g];
+            uint2 xm_hi = s_xmeta[buf][k][g + 8];
+            float   xsc_lo  = __uint_as_float(xm_lo.x);
+            int32_t init_lo = static_cast<int32_t>(xm_lo.y);
+            float   xsc_hi  = __uint_as_float(xm_hi.x);
+            int32_t init_hi = static_cast<int32_t>(xm_hi.y);
+
+            acc0 = fmaf(static_cast<float>(d0 + init_lo), ws_n0 * xsc_lo, acc0);
+            acc1 = fmaf(static_cast<float>(d1 + init_lo), ws_n1 * xsc_lo, acc1);
+            acc2 = fmaf(static_cast<float>(d2 + init_hi), ws_n0 * xsc_hi, acc2);
+            acc3 = fmaf(static_cast<float>(d3 + init_hi), ws_n1 * xsc_hi, acc3);
+        }
+
+        if (has_next) {
+            int nxt = buf ^ 1;
+            reinterpret_cast<uint4*>(s_w[nxt][lk][lr])[0]  = w_reg;
+            s_ws[nxt][lk][lr]                              = ws_reg;
+            reinterpret_cast<int4*>(s_x0[nxt][lk][lr])[0]  = x0_reg;
+            reinterpret_cast<int4*>(s_x1[nxt][lk][lr])[0]  = x1_reg;
+            s_xmeta[nxt][lk][lr]                           = xm_reg;
+            __syncthreads();
+            buf = nxt;
+        }
+    }
+
+    // Reuse s_w[0] as 1 KB reduction buffer for warp_k=1 -> warp_k=0
+    __syncthreads();
+    float (*s_red)[16][8] = reinterpret_cast<float (*)[16][8]>(s_w[0]);
+    if (warp_k == 1) {
+        s_red[warp_n][g][n0]     = acc0;
+        s_red[warp_n][g][n1]     = acc1;
+        s_red[warp_n][g + 8][n0] = acc2;
+        s_red[warp_n][g + 8][n1] = acc3;
+    }
+    __syncthreads();
 
     tracer.mark_compute_done();
     pdl_trigger_launch_completion<EnablePDL>();
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
-    for (int m = 0; m < m_cnt; ++m) {
-        float r0 = halfwarp_reduce_sum(acc0[m]);
-        float r1 = halfwarp_reduce_sum(acc1[m]);
-        if (hlane == 0) {
-            if (v0) {
-                size_t idx0 = (size_t)(m0 + m) * ld_y + row0;
-                if (residual != nullptr) r0 += __half2float(residual[idx0]);
-                y[idx0] = __float2half(r0);
+    if (warp_k == 0) {
+        acc0 += s_red[warp_n][g][n0];
+        acc1 += s_red[warp_n][g][n1];
+        acc2 += s_red[warp_n][g + 8][n0];
+        acc3 += s_red[warp_n][g + 8][n1];
+
+        const int m_lo = m0 + g;
+        const int m_hi = m0 + g + 8;
+        const int col0 = row_base + n0;
+        const int col1 = row_base + n1;
+        if (m_lo < M) {
+            if (col0 < N) {
+                size_t idx = (size_t)m_lo * ld_y + col0;
+                if (residual != nullptr) acc0 += __half2float(residual[idx]);
+                y[idx] = __float2half(acc0);
             }
-            if (v1) {
-                size_t idx1 = (size_t)(m0 + m) * ld_y + row1;
-                if (residual != nullptr) r1 += __half2float(residual[idx1]);
-                y[idx1] = __float2half(r1);
+            if (col1 < N) {
+                size_t idx = (size_t)m_lo * ld_y + col1;
+                if (residual != nullptr) acc1 += __half2float(residual[idx]);
+                y[idx] = __float2half(acc1);
+            }
+        }
+        if (m_hi < M) {
+            if (col0 < N) {
+                size_t idx = (size_t)m_hi * ld_y + col0;
+                if (residual != nullptr) acc2 += __half2float(residual[idx]);
+                y[idx] = __float2half(acc2);
+            }
+            if (col1 < N) {
+                size_t idx = (size_t)m_hi * ld_y + col1;
+                if (residual != nullptr) acc3 += __half2float(residual[idx]);
+                y[idx] = __float2half(acc3);
             }
         }
     }
-#else
-    #pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        if (m < m_cnt) {
-            float r0 = halfwarp_reduce_sum(acc0[m]);
-            float r1 = halfwarp_reduce_sum(acc1[m]);
-            if (hlane == 0) {
-                if (v0) {
-                    size_t idx0 = (size_t)(m0 + m) * ld_y + row0;
-                    if (residual != nullptr) r0 += __half2float(residual[idx0]);
-                    y[idx0] = __float2half(r0);
-                }
-                if (v1) {
-                    size_t idx1 = (size_t)(m0 + m) * ld_y + row1;
-                    if (residual != nullptr) r1 += __half2float(residual[idx1]);
-                    y[idx1] = __float2half(r1);
-                }
-            }
-        }
-    }
-#endif
     tracer.finish();
 }
 
