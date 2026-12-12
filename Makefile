@@ -24,7 +24,7 @@ ifeq ($(USE_CUBLASLT),1)
 endif
 
 SRCS := src/main.cu
-HDRS := src/gguf_header.hpp src/kernels.cuh src/parity.cuh
+HDRS := src/gguf_header.hpp src/kernels.cuh src/layer_graph.cuh src/parity.cuh
 
 .PHONY: all clean test-parity
 
@@ -38,10 +38,16 @@ $(BUILD_DIR):
 
 test-parity: $(TARGET)
 	./$(TARGET) --profile qwen3-4b --quant q4_0 --regime n1 --steps 4 --skip-sol
+	./$(TARGET) --profile qwen3-4b --quant q4_0 --regime n1 --steps 4 --skip-sol --graph-mode explicit --pdl 1 --multistream 1
 	@if ./$(TARGET) --profile qwen3-4b --quant q4_0 --regime n1 --steps 4 --skip-sol --inject-bug; then \
-		echo "ERROR: --inject-bug unexpectedly passed parity!"; exit 1; \
+		echo "ERROR: --inject-bug unexpectedly passed parity (capture)!"; exit 1; \
 	else \
-		echo "OK: parity gate rejected injected dequantization bug."; \
+		echo "OK: parity gate rejected injected dequantization bug (capture)."; \
+	fi
+	@if ./$(TARGET) --profile qwen3-4b --quant q4_0 --regime n1 --steps 4 --skip-sol --graph-mode explicit --inject-bug; then \
+		echo "ERROR: --inject-bug unexpectedly passed parity (explicit)!"; exit 1; \
+	else \
+		echo "OK: parity gate rejected injected dequantization bug (explicit)."; \
 	fi
 
 clean:

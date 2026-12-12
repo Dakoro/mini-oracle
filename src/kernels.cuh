@@ -29,7 +29,53 @@ struct QuantMatrix {
     int rows = 0;
     int cols = 0;
     QuantType qtype = QuantType::Q4_0;
+
+    // Zero-copy row slice view (used by --multistream 1 for Q/KV and Gate/Up splits)
+    QuantMatrix slice_rows(int row_offset, int num_rows) const {
+        const size_t nb_per_row = static_cast<size_t>(cols / QK_BLK);
+        const size_t blk_off    = static_cast<size_t>(row_offset) * nb_per_row;
+        const size_t qs_off     = quant_qs_bytes(qtype, blk_off);
+        QuantMatrix sub{};
+        sub.qs     = static_cast<uint8_t*>(qs) + qs_off;
+        sub.scales = scales + blk_off;
+        sub.rows   = num_rows;
+        sub.cols   = cols;
+        sub.qtype  = qtype;
+        return sub;
+    }
 };
+
+// Programmatic Dependent Launch (PDL) device helpers:
+// Active only when EnablePDL=true AND compiled for Hopper/Blackwell (__CUDA_ARCH__ >= 900)
+// on CUDA >= 12.0. Compiles cleanly to a no-op on sm_89 and when EnablePDL=false.
+template <bool EnablePDL>
+__device__ __forceinline__ void pdl_trigger_launch_completion() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (EnablePDL) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+template <bool EnablePDL>
+__device__ __forceinline__ void pdl_grid_dependency_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (EnablePDL) {
+        cudaGridDependencySynchronize();
+    }
+#endif
+}
+
+template <bool EnablePDL>
+__device__ __forceinline__ void pdl_prefetch_l1(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (EnablePDL) {
+        asm volatile("prefetch.global.L1 [%0];" :: "l"(ptr));
+    }
+#else
+    (void)ptr;
+#endif
+}
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
@@ -69,6 +115,7 @@ __global__ void oracle_sol_memcpy_read(
 }
 
 // 2. Fused RMSNorm
+template <bool EnablePDL = false>
 __global__ void oracle_rmsnorm(
     const __half* __restrict__ x,
     const float*  __restrict__ gamma,
@@ -78,6 +125,13 @@ __global__ void oracle_rmsnorm(
     const int m = blockIdx.x;
     const __half* xm = x + (size_t)m * d_model;
     __half* om = out + (size_t)m * d_model;
+
+    // Independent weight prefetch before syncing on upstream activations (x)
+    float g0 = 0.0f;
+    if constexpr (EnablePDL) {
+        if (threadIdx.x < d_model) g0 = __ldg(&gamma[threadIdx.x]);
+        pdl_grid_dependency_sync<EnablePDL>();
+    }
 
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < d_model; i += blockDim.x) {
@@ -99,10 +153,23 @@ __global__ void oracle_rmsnorm(
     }
     __syncthreads();
 
+    // Release dependent kernel launch so downstream GEMV/Quant can prefetch weights during stores
+    pdl_trigger_launch_completion<EnablePDL>();
+
     const float inv_rms = smem[0];
-    for (int i = threadIdx.x; i < d_model; i += blockDim.x) {
-        float v = __half2float(xm[i]) * inv_rms * gamma[i];
-        om[i] = __float2half(v);
+    if constexpr (EnablePDL) {
+        if (threadIdx.x < d_model) {
+            om[threadIdx.x] = __float2half(__half2float(xm[threadIdx.x]) * inv_rms * g0);
+        }
+        for (int i = threadIdx.x + blockDim.x; i < d_model; i += blockDim.x) {
+            float v = __half2float(xm[i]) * inv_rms * gamma[i];
+            om[i] = __float2half(v);
+        }
+    } else {
+        for (int i = threadIdx.x; i < d_model; i += blockDim.x) {
+            float v = __half2float(xm[i]) * inv_rms * gamma[i];
+            om[i] = __float2half(v);
+        }
     }
 }
 
@@ -125,7 +192,7 @@ __device__ __forceinline__ __half2 dot_q4_word_h2(
     return acc;
 }
 
-template <bool InjectBug = false, int RowsPerHW = 2>
+template <bool InjectBug = false, int RowsPerHW = 2, bool EnablePDL = false>
 __global__ void oracle_gemv_q4(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
@@ -146,13 +213,45 @@ __global__ void oracle_gemv_q4(
         const uint4*  qs0 = qs     + (size_t)row * nb;
         const __half* sc0 = scales + (size_t)row * nb;
 
+        uint4  pre_w0a{};
+        __half pre_s0a = __float2half(0.0f);
+        uint4  pre_w0b{};
+        __half pre_s0b = __float2half(0.0f);
+        if constexpr (EnablePDL) {
+            if (hlane < nb) {
+                pre_w0a = __ldg(&qs0[hlane]);
+                pre_s0a = __ldg(&sc0[hlane]);
+            }
+            if (hlane + 16 < nb) {
+                pre_w0b = __ldg(&qs0[hlane + 16]);
+                pre_s0b = __ldg(&sc0[hlane + 16]);
+            }
+            pdl_grid_dependency_sync<EnablePDL>();
+        }
+
         float acc = 0.0f;
         int b = hlane;
         for (; b + 16 < nb; b += 32) {
-            uint4  w0a = __ldg(&qs0[b]);
-            __half s0a = __ldg(&sc0[b]);
-            uint4  w0b = __ldg(&qs0[b + 16]);
-            __half s0b = __ldg(&sc0[b + 16]);
+            uint4  w0a;
+            __half s0a;
+            uint4  w0b;
+            __half s0b;
+            if constexpr (EnablePDL) {
+                if (b == hlane) {
+                    w0a = pre_w0a; s0a = pre_s0a;
+                    w0b = pre_w0b; s0b = pre_s0b;
+                } else {
+                    w0a = __ldg(&qs0[b]);
+                    s0a = __ldg(&sc0[b]);
+                    w0b = __ldg(&qs0[b + 16]);
+                    s0b = __ldg(&sc0[b + 16]);
+                }
+            } else {
+                w0a = __ldg(&qs0[b]);
+                s0a = __ldg(&sc0[b]);
+                w0b = __ldg(&qs0[b + 16]);
+                s0b = __ldg(&sc0[b + 16]);
+            }
 
             uint4 xl0 = __ldg(&x4[(b << 2) + 0]);
             uint4 xl1 = __ldg(&x4[(b << 2) + 1]);
@@ -187,8 +286,15 @@ __global__ void oracle_gemv_q4(
             uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
             uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
 
-            uint4 w0 = __ldg(&qs0[b]);
-            float s0 = __half2float(__ldg(&sc0[b]));
+            uint4 w0;
+            float s0;
+            if constexpr (EnablePDL) {
+                w0 = (b == hlane) ? pre_w0a : __ldg(&qs0[b]);
+                s0 = __half2float((b == hlane) ? pre_s0a : __ldg(&sc0[b]));
+            } else {
+                w0 = __ldg(&qs0[b]);
+                s0 = __half2float(__ldg(&sc0[b]));
+            }
 
             __half2 a0 = __float2half2_rn(0.0f);
             a0 = dot_q4_word_h2<InjectBug>(w0.x, xl0.x, xl0.y, xh0.x, xh0.y, a0);
@@ -199,6 +305,7 @@ __global__ void oracle_gemv_q4(
             acc = fmaf(f0.x + f0.y, s0, acc);
         }
 
+        pdl_trigger_launch_completion<EnablePDL>();
         acc = halfwarp_reduce_sum(acc);
         if (hlane == 0) {
             if (residual != nullptr) acc += __half2float(residual[row]);
@@ -215,19 +322,49 @@ __global__ void oracle_gemv_q4(
         const uint4*  qs1 = qs     + (size_t)row1 * nb;
         const __half* sc1 = scales + (size_t)row1 * nb;
 
+        uint4  pre_w0a{}, pre_w1a{};
+        __half pre_s0a = __float2half(0.0f), pre_s1a = __float2half(0.0f);
+        if constexpr (EnablePDL) {
+            if (v0 && hlane < nb) {
+                pre_w0a = __ldg(&qs0[hlane]);
+                pre_s0a = __ldg(&sc0[hlane]);
+                if (v1) {
+                    pre_w1a = __ldg(&qs1[hlane]);
+                    pre_s1a = __ldg(&sc1[hlane]);
+                }
+            }
+            pdl_grid_dependency_sync<EnablePDL>();
+        }
+
         float acc0 = 0.0f;
         float acc1 = 0.0f;
 
         if (v0) {
             int b = hlane;
             for (; b + 16 < nb; b += 32) {
-                uint4  w0a = __ldg(&qs0[b]);
-                __half s0a = __ldg(&sc0[b]);
+                uint4  w0a;
+                __half s0a;
                 uint4  w1a{};
                 __half s1a = __float2half(0.0f);
-                if (v1) {
-                    w1a = __ldg(&qs1[b]);
-                    s1a = __ldg(&sc1[b]);
+                if constexpr (EnablePDL) {
+                    if (b == hlane) {
+                        w0a = pre_w0a; s0a = pre_s0a;
+                        w1a = pre_w1a; s1a = pre_s1a;
+                    } else {
+                        w0a = __ldg(&qs0[b]);
+                        s0a = __ldg(&sc0[b]);
+                        if (v1) {
+                            w1a = __ldg(&qs1[b]);
+                            s1a = __ldg(&sc1[b]);
+                        }
+                    }
+                } else {
+                    w0a = __ldg(&qs0[b]);
+                    s0a = __ldg(&sc0[b]);
+                    if (v1) {
+                        w1a = __ldg(&qs1[b]);
+                        s1a = __ldg(&sc1[b]);
+                    }
                 }
                 int b2 = b + 16;
                 uint4  w0b = __ldg(&qs0[b2]);
@@ -291,13 +428,29 @@ __global__ void oracle_gemv_q4(
                 uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
                 uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
 
-                uint4 w0 = __ldg(&qs0[b]);
-                float s0 = __half2float(__ldg(&sc0[b]));
+                uint4 w0;
+                float s0;
                 uint4 w1{};
                 float s1 = 0.0f;
-                if (v1) {
-                    w1 = __ldg(&qs1[b]);
-                    s1 = __half2float(__ldg(&sc1[b]));
+                if constexpr (EnablePDL) {
+                    if (b == hlane) {
+                        w0 = pre_w0a; s0 = __half2float(pre_s0a);
+                        w1 = pre_w1a; s1 = __half2float(pre_s1a);
+                    } else {
+                        w0 = __ldg(&qs0[b]);
+                        s0 = __half2float(__ldg(&sc0[b]));
+                        if (v1) {
+                            w1 = __ldg(&qs1[b]);
+                            s1 = __half2float(__ldg(&sc1[b]));
+                        }
+                    }
+                } else {
+                    w0 = __ldg(&qs0[b]);
+                    s0 = __half2float(__ldg(&sc0[b]));
+                    if (v1) {
+                        w1 = __ldg(&qs1[b]);
+                        s1 = __half2float(__ldg(&sc1[b]));
+                    }
                 }
 
                 __half2 a0 = __float2half2_rn(0.0f);
@@ -320,6 +473,7 @@ __global__ void oracle_gemv_q4(
             }
         }
 
+        pdl_trigger_launch_completion<EnablePDL>();
         acc0 = halfwarp_reduce_sum(acc0);
         acc1 = halfwarp_reduce_sum(acc1);
         if (hlane == 0) {
@@ -353,7 +507,7 @@ __device__ __forceinline__ float dot_q8_word_h2(
     return acc;
 }
 
-template <bool InjectBug = false>
+template <bool InjectBug = false, bool EnablePDL = false>
 __global__ void oracle_gemv_q8(
     const uint4*  __restrict__ qs,
     const __half* __restrict__ scales,
@@ -376,6 +530,17 @@ __global__ void oracle_gemv_q8(
     const __half* sc1 = scales + (size_t)row1 * nb;
     const uint4*  x4  = reinterpret_cast<const uint4*>(x);
 
+    uint4 pre_w0a{}, pre_w0b{};
+    float pre_s0 = 0.0f;
+    if constexpr (EnablePDL) {
+        if (v0 && hlane < nb) {
+            pre_w0a = __ldg(&qs0[2 * hlane + 0]);
+            pre_w0b = __ldg(&qs0[2 * hlane + 1]);
+            pre_s0  = __half2float(__ldg(&sc0[hlane]));
+        }
+        pdl_grid_dependency_sync<EnablePDL>();
+    }
+
     float acc0 = 0.0f;
     float acc1 = 0.0f;
 
@@ -386,9 +551,21 @@ __global__ void oracle_gemv_q8(
             uint4 xh0 = __ldg(&x4[(b << 2) + 2]);
             uint4 xh1 = __ldg(&x4[(b << 2) + 3]);
 
-            uint4 w0a = __ldg(&qs0[2 * b + 0]);
-            uint4 w0b = __ldg(&qs0[2 * b + 1]);
-            float s0  = __half2float(__ldg(&sc0[b]));
+            uint4 w0a, w0b;
+            float s0;
+            if constexpr (EnablePDL) {
+                if (b == hlane) {
+                    w0a = pre_w0a; w0b = pre_w0b; s0 = pre_s0;
+                } else {
+                    w0a = __ldg(&qs0[2 * b + 0]);
+                    w0b = __ldg(&qs0[2 * b + 1]);
+                    s0  = __half2float(__ldg(&sc0[b]));
+                }
+            } else {
+                w0a = __ldg(&qs0[2 * b + 0]);
+                w0b = __ldg(&qs0[2 * b + 1]);
+                s0  = __half2float(__ldg(&sc0[b]));
+            }
 
             float blk0 = dot_q8_word_h2<InjectBug>(w0a.x, xl0.x, xl0.y)
                        + dot_q8_word_h2<InjectBug>(w0a.y, xl0.z, xl0.w)
@@ -417,6 +594,7 @@ __global__ void oracle_gemv_q8(
         }
     }
 
+    pdl_trigger_launch_completion<EnablePDL>();
     acc0 = halfwarp_reduce_sum(acc0);
     acc1 = halfwarp_reduce_sum(acc1);
     if (hlane == 0) {
@@ -463,6 +641,7 @@ inline void oracle_launch_gemv(
 
 // 4. Tiled dp4a GEMM (regime n16 + fallback pp2048):
 //    SoA int4 shared memory (zero bank conflicts, 10.24 KB/block) + 2 rows/half-warp (6.7x fewer MIO loads)
+template <bool EnablePDL = false>
 __global__ void oracle_quantize_x_q8(
     const __half* __restrict__ x,
     int8_t*       __restrict__ x_q8,
@@ -477,6 +656,9 @@ __global__ void oracle_quantize_x_q8(
 
     const int lane = threadIdx.x;
     const int idx  = (m * K) + (blk << 5) + lane;
+
+    pdl_grid_dependency_sync<EnablePDL>();
+
     float v = __half2float(x[idx]);
 
     float amax = fabsf(v);
@@ -490,6 +672,9 @@ __global__ void oracle_quantize_x_q8(
     q = max(-127, min(127, q));
     x_q8[idx] = static_cast<int8_t>(q);
 
+    // Let downstream GEMM launch and prefetch first Q4/Q8 weight tile while qsum finishes
+    pdl_trigger_launch_completion<EnablePDL>();
+
     int qsum = q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -501,8 +686,12 @@ __global__ void oracle_quantize_x_q8(
     }
 }
 
-template <bool InjectBug = false>
+template <bool InjectBug = false, bool EnablePDL = false>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __global__ __launch_bounds__(128, 6)
+#else
+__global__ __launch_bounds__(128, 4)
+#endif
 void oracle_gemm_q4(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
@@ -513,7 +702,8 @@ void oracle_gemm_q4(
     __half*        __restrict__ y,
     int M,
     int N,
-    int K) {
+    int K,
+    int ld_y) {
     constexpr int BM = 16;
     constexpr int KT = 16;
     constexpr int kBias = InjectBug ? 7 : 8;
@@ -540,6 +730,18 @@ void oracle_gemm_q4(
     for (int m = 0; m < BM; ++m) {
         acc0[m] = 0.0f;
         acc1[m] = 0.0f;
+    }
+
+    if constexpr (EnablePDL) {
+        if (v0 && hlane < nb) {
+            pdl_prefetch_l1<EnablePDL>(&qs[(size_t)row0 * nb + hlane]);
+            pdl_prefetch_l1<EnablePDL>(&scales[(size_t)row0 * nb + hlane]);
+            if (v1) {
+                pdl_prefetch_l1<EnablePDL>(&qs[(size_t)row1 * nb + hlane]);
+                pdl_prefetch_l1<EnablePDL>(&scales[(size_t)row1 * nb + hlane]);
+            }
+        }
+        pdl_grid_dependency_sync<EnablePDL>();
     }
 
     for (int kb = 0; kb < nb; kb += KT) {
@@ -651,6 +853,8 @@ void oracle_gemm_q4(
         __syncthreads();
     }
 
+    pdl_trigger_launch_completion<EnablePDL>();
+
     #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < m_cnt) {
@@ -658,12 +862,12 @@ void oracle_gemm_q4(
             float r1 = halfwarp_reduce_sum(acc1[m]);
             if (hlane == 0) {
                 if (v0) {
-                    size_t idx0 = (size_t)(m0 + m) * N + row0;
+                    size_t idx0 = (size_t)(m0 + m) * ld_y + row0;
                     if (residual != nullptr) r0 += __half2float(residual[idx0]);
                     y[idx0] = __float2half(r0);
                 }
                 if (v1) {
-                    size_t idx1 = (size_t)(m0 + m) * N + row1;
+                    size_t idx1 = (size_t)(m0 + m) * ld_y + row1;
                     if (residual != nullptr) r1 += __half2float(residual[idx1]);
                     y[idx1] = __float2half(r1);
                 }
@@ -672,8 +876,8 @@ void oracle_gemm_q4(
     }
 }
 
-template <bool InjectBug = false>
-__global__ __launch_bounds__(128, 6)
+template <bool InjectBug = false, bool EnablePDL = false>
+__global__ __launch_bounds__(128, 4)
 void oracle_gemm_q8(
     const uint4*   __restrict__ qs,
     const __half*  __restrict__ scales,
@@ -684,7 +888,8 @@ void oracle_gemm_q8(
     __half*        __restrict__ y,
     int M,
     int N,
-    int K) {
+    int K,
+    int ld_y) {
     constexpr int BM = 16;
     constexpr int KT = 16;
 
@@ -709,6 +914,22 @@ void oracle_gemm_q8(
     for (int m = 0; m < BM; ++m) {
         acc0[m] = 0.0f;
         acc1[m] = 0.0f;
+    }
+
+    if constexpr (EnablePDL) {
+        if (v0 && hlane < nb) {
+            size_t b0_idx = (size_t)row0 * nb + hlane;
+            pdl_prefetch_l1<EnablePDL>(&qs[2 * b0_idx + 0]);
+            pdl_prefetch_l1<EnablePDL>(&qs[2 * b0_idx + 1]);
+            pdl_prefetch_l1<EnablePDL>(&scales[b0_idx]);
+            if (v1) {
+                size_t b1_idx = (size_t)row1 * nb + hlane;
+                pdl_prefetch_l1<EnablePDL>(&qs[2 * b1_idx + 0]);
+                pdl_prefetch_l1<EnablePDL>(&qs[2 * b1_idx + 1]);
+                pdl_prefetch_l1<EnablePDL>(&scales[b1_idx]);
+            }
+        }
+        pdl_grid_dependency_sync<EnablePDL>();
     }
 
     for (int kb = 0; kb < nb; kb += KT) {
@@ -818,6 +1039,8 @@ void oracle_gemm_q8(
     }
 
     (void)x_sums;
+    pdl_trigger_launch_completion<EnablePDL>();
+
     #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < m_cnt) {
@@ -825,12 +1048,12 @@ void oracle_gemm_q8(
             float r1 = halfwarp_reduce_sum(acc1[m]);
             if (hlane == 0) {
                 if (v0) {
-                    size_t idx0 = (size_t)(m0 + m) * N + row0;
+                    size_t idx0 = (size_t)(m0 + m) * ld_y + row0;
                     if (residual != nullptr) r0 += __half2float(residual[idx0]);
                     y[idx0] = __float2half(r0);
                 }
                 if (v1) {
-                    size_t idx1 = (size_t)(m0 + m) * N + row1;
+                    size_t idx1 = (size_t)(m0 + m) * ld_y + row1;
                     if (residual != nullptr) r1 += __half2float(residual[idx1]);
                     y[idx1] = __float2half(r1);
                 }
@@ -853,19 +1076,19 @@ inline void oracle_launch_gemm(
     const int nb = W.cols >> 5;
     dim3 q_block(32, 4);
     dim3 q_grid((nb + 3) / 4, M);
-    oracle_quantize_x_q8<<<q_grid, q_block, 0, stream>>>(x, x_q8, x_scales, x_sums, M, W.cols);
+    oracle_quantize_x_q8<false><<<q_grid, q_block, 0, stream>>>(x, x_q8, x_scales, x_sums, M, W.cols);
 
     dim3 g_block(128);
     dim3 g_grid((W.rows + 15) / 16, (M + 15) / 16);
     const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(x_q8);
     if (W.qtype == QuantType::Q4_0) {
-        oracle_gemm_q4<InjectBug><<<g_grid, g_block, 0, stream>>>(
+        oracle_gemm_q4<InjectBug, false><<<g_grid, g_block, 0, stream>>>(
             static_cast<const uint4*>(W.qs), W.scales, xq_i32, x_scales, x_sums,
-            residual, y, M, W.rows, W.cols);
+            residual, y, M, W.rows, W.cols, W.rows);
     } else {
-        oracle_gemm_q8<InjectBug><<<g_grid, g_block, 0, stream>>>(
+        oracle_gemm_q8<InjectBug, false><<<g_grid, g_block, 0, stream>>>(
             static_cast<const uint4*>(W.qs), W.scales, xq_i32, x_scales, x_sums,
-            residual, y, M, W.rows, W.cols);
+            residual, y, M, W.rows, W.cols, W.rows);
     }
 }
 
@@ -926,6 +1149,7 @@ __global__ void oracle_dequant_gemm_q8(
 }
 
 // 6. Split-Half NeoX RoPE + Contiguous FP16 KV-Cache Update
+template <bool EnablePDL = false>
 __global__ void oracle_rope_kv_cache(
     const __half* __restrict__ qkv,
     __half*       __restrict__ q_out,
@@ -954,10 +1178,13 @@ __global__ void oracle_rope_kv_cache(
     const int kv_dim  = n_kv_heads * head_dim;
     const int qkv_dim = q_dim + 2 * kv_dim;
 
+    // Independent transcendental math executes before syncing on upstream QKV output
     float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
     float angle = static_cast<float>(pos) * freq;
     float c = cosf(angle);
     float s = sinf(angle);
+
+    pdl_grid_dependency_sync<EnablePDL>();
 
     const __half* src_tok = qkv + (size_t)tok * qkv_dim;
     if (h_idx < n_heads) {
@@ -965,6 +1192,7 @@ __global__ void oracle_rope_kv_cache(
         __half* q_dst      = q_out + (size_t)tok * q_dim + h_idx * head_dim;
         float x0 = __half2float(q_in[i]);
         float x1 = __half2float(q_in[i + half_d]);
+        pdl_trigger_launch_completion<EnablePDL>();
         q_dst[i]          = __float2half(x0 * c - x1 * s);
         q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
     } else {
@@ -975,11 +1203,104 @@ __global__ void oracle_rope_kv_cache(
 
         float x0 = __half2float(k_in[i]);
         float x1 = __half2float(k_in[i + half_d]);
+        __half v0 = v_in[i];
+        __half v1 = v_in[i + half_d];
+        pdl_trigger_launch_completion<EnablePDL>();
         k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
         k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
-        v_cache[kv_off + i]          = v_in[i];
-        v_cache[kv_off + i + half_d] = v_in[i + half_d];
+        v_cache[kv_off + i]          = v0;
+        v_cache[kv_off + i + half_d] = v1;
     }
+}
+
+// 6b. Decoupled Q-only and KV-only RoPE kernels for --multistream 1 fork-join branches
+template <bool EnablePDL = false>
+__global__ void oracle_rope_q(
+    const __half* __restrict__ qkv,
+    __half*       __restrict__ q_out,
+    const int*    __restrict__ d_pos,
+    int batch,
+    int T_step,
+    int n_heads,
+    int qkv_dim,
+    int head_dim,
+    float rope_theta) {
+    const int qh     = blockIdx.x;
+    const int tok    = blockIdx.y;
+    const int i      = threadIdx.x;
+    const int half_d = head_dim >> 1;
+    if (i >= half_d || qh >= n_heads) return;
+
+    const int b = tok / T_step;
+    if (b >= batch) return;
+    const int t   = tok - b * T_step;
+    const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
+    const int q_dim = n_heads * head_dim;
+
+    float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    float angle = static_cast<float>(pos) * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+
+    pdl_grid_dependency_sync<EnablePDL>();
+
+    const __half* q_in = qkv + (size_t)tok * qkv_dim + qh * head_dim;
+    __half* q_dst      = q_out + (size_t)tok * q_dim + qh * head_dim;
+    float x0 = __half2float(q_in[i]);
+    float x1 = __half2float(q_in[i + half_d]);
+    pdl_trigger_launch_completion<EnablePDL>();
+    q_dst[i]          = __float2half(x0 * c - x1 * s);
+    q_dst[i + half_d] = __float2half(x0 * s + x1 * c);
+}
+
+template <bool EnablePDL = false>
+__global__ void oracle_rope_kv_write(
+    const __half* __restrict__ qkv,
+    __half*       __restrict__ k_cache,
+    __half*       __restrict__ v_cache,
+    const int*    __restrict__ d_pos,
+    int batch,
+    int T_step,
+    int max_seq,
+    int q_dim,
+    int n_kv_heads,
+    int head_dim,
+    float rope_theta) {
+    const int kvh    = blockIdx.x;
+    const int tok    = blockIdx.y;
+    const int i      = threadIdx.x;
+    const int half_d = head_dim >> 1;
+    if (i >= half_d || kvh >= n_kv_heads) return;
+
+    const int b = tok / T_step;
+    if (b >= batch) return;
+    const int t   = tok - b * T_step;
+    const int pos = (d_pos != nullptr ? *d_pos : 0) + t;
+
+    const int kv_dim  = n_kv_heads * head_dim;
+    const int qkv_dim = q_dim + 2 * kv_dim;
+
+    float freq  = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    float angle = static_cast<float>(pos) * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+
+    pdl_grid_dependency_sync<EnablePDL>();
+
+    const __half* src_tok = qkv + (size_t)tok * qkv_dim;
+    const __half* k_in    = src_tok + q_dim + kvh * head_dim;
+    const __half* v_in    = src_tok + q_dim + kv_dim + kvh * head_dim;
+    size_t kv_off = (((size_t)b * n_kv_heads + kvh) * max_seq + pos) * head_dim;
+
+    float x0 = __half2float(k_in[i]);
+    float x1 = __half2float(k_in[i + half_d]);
+    __half v0 = v_in[i];
+    __half v1 = v_in[i + half_d];
+    pdl_trigger_launch_completion<EnablePDL>();
+    k_cache[kv_off + i]          = __float2half(x0 * c - x1 * s);
+    k_cache[kv_off + i + half_d] = __float2half(x0 * s + x1 * c);
+    v_cache[kv_off + i]          = v0;
+    v_cache[kv_off + i + half_d] = v1;
 }
 
 // 7. Register-Resident GQA FlashDecoding Split-KV Attention
@@ -1007,6 +1328,7 @@ __device__ __forceinline__ void load_vec_fp16(
     }
 }
 
+template <bool EnablePDL = false>
 __global__ __launch_bounds__(128, 8)
 void oracle_attn_decode_gqa128(
     const __half* __restrict__ q,
@@ -1041,6 +1363,14 @@ void oracle_attn_decode_gqa128(
 
     const __half2 h_scale = __float2half2_rn(rsqrtf(static_cast<float>(HD)));
 
+    const uint2* k_base = reinterpret_cast<const uint2*>(
+        k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
+    const uint2* v_base = reinterpret_cast<const uint2*>(
+        v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
+
+    // Wait for upstream RoPE + KV-cache write before reading q and newest KV entry
+    pdl_grid_dependency_sync<EnablePDL>();
+
     __half2 q0[QPW], q1[QPW];
     float o0[QPW], o1[QPW], o2[QPW], o3[QPW];
     float m_val[QPW], l_val[QPW];
@@ -1062,11 +1392,6 @@ void oracle_attn_decode_gqa128(
         m_val[qi] = -INFINITY;
         l_val[qi] = 0.0f;
     }
-
-    const uint2* k_base = reinterpret_cast<const uint2*>(
-        k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
-    const uint2* v_base = reinterpret_cast<const uint2*>(
-        v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * HD);
 
     for (int t = t0 + warp; t < t1; t += WARPS) {
         uint2 kv = __ldg(&k_base[(size_t)t * 32 + lane]);
@@ -1118,6 +1443,8 @@ void oracle_attn_decode_gqa128(
     }
     __syncthreads();
 
+    pdl_trigger_launch_completion<EnablePDL>();
+
     const int qi      = warp;
     const int q_local = q_grp * QPW + qi;
     if (q_local >= gqa) return;
@@ -1164,6 +1491,7 @@ void oracle_attn_decode_gqa128(
     }
 }
 
+template <bool EnablePDL = false>
 __global__ void oracle_attn_decode_split(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -1197,6 +1525,8 @@ __global__ void oracle_attn_decode_split(
     const __half* q_ptr  = q + ((size_t)b * n_heads + q_head) * head_dim;
     const __half* k_base = k_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
     const __half* v_base = v_cache + ((size_t)b * n_kv_heads + kv_head) * max_seq * head_dim;
+
+    pdl_grid_dependency_sync<EnablePDL>();
 
     float q_reg[MAX_E];
     float o_reg[MAX_E];
@@ -1245,6 +1575,8 @@ __global__ void oracle_attn_decode_split(
     }
     __syncthreads();
 
+    pdl_trigger_launch_completion<EnablePDL>();
+
     if (warp == 0) {
         const size_t sp_idx = ((size_t)b * n_heads + q_head) * num_splits + sp;
         float m_all = -INFINITY;
@@ -1270,6 +1602,7 @@ __global__ void oracle_attn_decode_split(
     }
 }
 
+template <bool EnablePDL = false>
 __global__ void oracle_attn_decode_reduce(
     const float* __restrict__ split_m,
     const float* __restrict__ split_l,
@@ -1284,6 +1617,8 @@ __global__ void oracle_attn_decode_reduce(
     if (d >= head_dim) return;
 
     const size_t base = ((size_t)b * n_heads + q_head) * num_splits;
+
+    pdl_grid_dependency_sync<EnablePDL>();
 
     __shared__ float s_w[ATTN_MAX_SPLITS];
     if (d < 32) {
@@ -1305,6 +1640,8 @@ __global__ void oracle_attn_decode_reduce(
         if (d < num_splits) s_w[d] = ws * inv_l;
     }
     __syncthreads();
+
+    pdl_trigger_launch_completion<EnablePDL>();
 
     float o_val = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
@@ -1342,7 +1679,7 @@ inline void oracle_launch_attn_decode(
 
         dim3 sp_grid(n_kv_heads * q_groups, batch, num_splits);
         dim3 sp_block(32, 4);
-        oracle_attn_decode_gqa128<<<sp_grid, sp_block, 0, stream>>>(
+        oracle_attn_decode_gqa128<false><<<sp_grid, sp_block, 0, stream>>>(
             q, k_cache, v_cache, split_m, split_l, split_o, out, d_pos,
             max_seq, n_heads, n_kv_heads, num_splits, q_groups);
     } else {
@@ -1353,7 +1690,7 @@ inline void oracle_launch_attn_decode(
         dim3 sp_grid(n_heads, batch, num_splits);
         dim3 sp_block(32, 4);
         size_t smem = (8 + 4 * head_dim) * sizeof(float);
-        oracle_attn_decode_split<<<sp_grid, sp_block, smem, stream>>>(
+        oracle_attn_decode_split<false><<<sp_grid, sp_block, smem, stream>>>(
             q, k_cache, v_cache, split_m, split_l, split_o, d_pos,
             max_seq, n_heads, n_kv_heads, head_dim, num_splits);
     }
@@ -1361,12 +1698,13 @@ inline void oracle_launch_attn_decode(
     if (num_splits > 1) {
         dim3 rd_grid(n_heads, batch);
         dim3 rd_block(head_dim);
-        oracle_attn_decode_reduce<<<rd_grid, rd_block, 0, stream>>>(
+        oracle_attn_decode_reduce<false><<<rd_grid, rd_block, 0, stream>>>(
             split_m, split_l, split_o, out, n_heads, head_dim, num_splits);
     }
 }
 
 // 8. Causal GQA Prefill Attention (regime pp2048)
+template <bool EnablePDL = false>
 __global__ void oracle_attn_prefill(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -1398,6 +1736,8 @@ __global__ void oracle_attn_prefill(
 
     const __half* k_base = k_cache + (size_t)kv_head * max_seq * head_dim;
     const __half* v_base = v_cache + (size_t)kv_head * max_seq * head_dim;
+
+    pdl_grid_dependency_sync<EnablePDL>();
 
     float q_reg[MAX_E];
     float o_reg[MAX_E];
@@ -1455,6 +1795,8 @@ __global__ void oracle_attn_prefill(
         __syncthreads();
     }
 
+    pdl_trigger_launch_completion<EnablePDL>();
+
     if (q_pos < T) {
         float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
         __half* o_dst = out + (size_t)q_pos * q_dim + q_head * head_dim;
@@ -1465,6 +1807,7 @@ __global__ void oracle_attn_prefill(
 }
 
 // 9. Fused SwiGLU
+template <bool EnablePDL = false>
 __global__ void oracle_swiglu(
     const __half* __restrict__ gate_up,
     __half*       __restrict__ out,
@@ -1476,9 +1819,13 @@ __global__ void oracle_swiglu(
 
     int m = idx / d_ff;
     int i = idx - m * d_ff;
+
+    pdl_grid_dependency_sync<EnablePDL>();
+
     float g = __half2float(gate_up[(size_t)m * (2 * d_ff) + i]);
     float u = __half2float(gate_up[(size_t)m * (2 * d_ff) + d_ff + i]);
     float silu = g / (1.0f + expf(-g));
+    pdl_trigger_launch_completion<EnablePDL>();
     out[idx] = __float2half(silu * u);
 }
 

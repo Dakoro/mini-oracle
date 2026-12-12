@@ -1,10 +1,7 @@
 #include "gguf_header.hpp"
 #include "kernels.cuh"
+#include "layer_graph.cuh"
 #include "parity.cuh"
-
-#if USE_CUBLASLT
-#include <cublasLt.h>
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -14,47 +11,28 @@
 #include <string>
 #include <vector>
 
-#define CUDA_CHECK(expr)                                                           \
-    do {                                                                           \
-        cudaError_t _err = (expr);                                                 \
-        if (_err != cudaSuccess) {                                                 \
-            std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,     \
-                         cudaGetErrorString(_err));                                \
-            std::exit(2);                                                          \
-        }                                                                          \
-    } while (0)
-
-#if USE_CUBLASLT
-#define CUBLAS_CHECK(expr)                                                         \
-    do {                                                                           \
-        cublasStatus_t _st = (expr);                                               \
-        if (_st != CUBLAS_STATUS_SUCCESS) {                                        \
-            std::fprintf(stderr, "cuBLASLt error %s:%d: status=%d\n",              \
-                         __FILE__, __LINE__, static_cast<int>(_st));               \
-            std::exit(2);                                                          \
-        }                                                                          \
-    } while (0)
-#endif
-
 enum class Regime { N1, N16, PP2048 };
 
 struct CliOpts {
-    std::string profile    = "qwen3-4b";
-    std::string gguf_path  = "";
-    QuantType   qtype      = QuantType::Q4_0;
-    Regime      regime     = Regime::N1;
-    int         batch      = -1;
-    int         ctx        = 512;
-    int         steps      = -1;
-    int         prompt_len = 2048;
-    int         warmup     = -1;
-    double      peak_bw    = 0.0;
-    bool        use_graph  = true;
-    bool        sol_only   = false;
-    bool        skip_sol   = false;
+    std::string profile     = "qwen3-4b";
+    std::string gguf_path   = "";
+    QuantType   qtype       = QuantType::Q4_0;
+    Regime      regime      = Regime::N1;
+    int         batch       = -1;
+    int         ctx         = 512;
+    int         steps       = -1;
+    int         prompt_len  = 2048;
+    int         warmup      = -1;
+    double      peak_bw     = 0.0;
+    bool        use_graph   = true;
+    GraphMode   graph_mode  = GraphMode::Capture;
+    bool        pdl         = false;
+    bool        multistream = false;
+    bool        sol_only    = false;
+    bool        skip_sol    = false;
     bool        skip_parity = false;
-    bool        inject_bug = false;
-    std::string json_out   = "";
+    bool        inject_bug  = false;
+    std::string json_out    = "";
 };
 
 static inline size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
@@ -87,103 +65,6 @@ struct StaticArena {
         base = nullptr;
         cap = used = 0;
     }
-};
-
-struct LayerWeights {
-    float*      gamma1 = nullptr;
-    float*      gamma2 = nullptr;
-    QuantMatrix w_qkv;
-    QuantMatrix w_o;
-    QuantMatrix w_gate_up;
-    QuantMatrix w_down;
-    __half*     k_cache = nullptr;
-    __half*     v_cache = nullptr;
-};
-
-#if USE_CUBLASLT
-struct LtPlan {
-    cublasLtMatmulDesc_t   op_desc = nullptr;
-    cublasLtMatrixLayout_t a_desc  = nullptr;
-    cublasLtMatrixLayout_t b_desc  = nullptr;
-    cublasLtMatrixLayout_t c_desc  = nullptr;
-    cublasLtMatmulAlgo_t   algo{};
-    bool valid = false;
-
-    void init(cublasLtHandle_t h, int M, int N, int K, size_t ws_bytes) {
-        destroy();
-        CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-        cublasOperation_t transA = CUBLAS_OP_T;
-        cublasOperation_t transB = CUBLAS_OP_N;
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
-        // Row-major Y[M,N] = X[M,K] @ W[N,K]^T  <=>  Col-major Y[N,M] = W[K,N]^T @ X[K,M]
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16F, K, N, K));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16F, K, M, K));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16F, N, M, N));
-
-        cublasLtMatmulPreference_t pref = nullptr;
-        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)));
-
-        cublasLtMatmulHeuristicResult_t heur{};
-        int returned = 0;
-        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-            h, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned));
-        cublasLtMatmulPreferenceDestroy(pref);
-        if (returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS && heur.workspaceSize <= ws_bytes) {
-            algo = heur.algo;
-            valid = true;
-        }
-    }
-
-    void run(cublasLtHandle_t h, const __half* w_fp16, const __half* x_fp16,
-             const __half* res_fp16, __half* y_fp16, void* ws, size_t ws_bytes, cudaStream_t stream) const {
-        float alpha = 1.0f;
-        float beta  = (res_fp16 != nullptr) ? 1.0f : 0.0f;
-        const void* c_ptr = (res_fp16 != nullptr) ? static_cast<const void*>(res_fp16)
-                                                  : static_cast<const void*>(y_fp16);
-        CUBLAS_CHECK(cublasLtMatmul(
-            h, op_desc, &alpha, w_fp16, a_desc, x_fp16, b_desc, &beta,
-            c_ptr, c_desc, y_fp16, c_desc, &algo, ws, ws_bytes, stream));
-    }
-
-    void destroy() {
-        if (a_desc)  cublasLtMatrixLayoutDestroy(a_desc);
-        if (b_desc)  cublasLtMatrixLayoutDestroy(b_desc);
-        if (c_desc)  cublasLtMatrixLayoutDestroy(c_desc);
-        if (op_desc) cublasLtMatmulDescDestroy(op_desc);
-        a_desc = b_desc = c_desc = nullptr;
-        op_desc = nullptr;
-        valid = false;
-    }
-};
-#endif
-
-struct Workspace {
-    __half*  x        = nullptr;  // [M, d_model]
-    __half*  h        = nullptr;  // [M, d_model]
-    __half*  qkv      = nullptr;  // [M, qkv_dim]
-    __half*  q_buf    = nullptr;  // [M, q_dim]
-    __half*  attn_out = nullptr;  // [M, q_dim]
-    __half*  gate_up  = nullptr;  // [M, 2 * d_ff]
-    __half*  ffn_act  = nullptr;  // [M, d_ff]
-    int8_t*  x_q8     = nullptr;  // [M, max_K]
-    float*   x_scales = nullptr;  // [M, max_K / 32]
-    int32_t* x_sums   = nullptr;  // [M, max_K / 32]
-    __half*  dequant_w = nullptr; // [max_N * max_K] (pp2048 cuBLASLt only)
-    void*    lt_ws    = nullptr;
-    size_t   lt_ws_bytes = 0;
-    float*   attn_split_m = nullptr;
-    float*   attn_split_l = nullptr;
-    float*   attn_split_o = nullptr;
-    int*     d_pos    = nullptr;
-    double*  d_chk    = nullptr;
-    int*     d_bad    = nullptr;
-#if USE_CUBLASLT
-    cublasLtHandle_t lt_handle = nullptr;
-    LtPlan plan_qkv, plan_o, plan_gu, plan_down;
-#endif
 };
 
 // Streaming read-only memory ceiling benchmark (buffer > L2 cache, freed right after)
@@ -251,127 +132,15 @@ static double run_sol_memcpy_bench(cudaStream_t stream) {
     return (static_cast<double>(bytes) * iters) / (static_cast<double>(ms) * 1e6);
 }
 
-template <bool InjectBug>
-static void dispatch_linear(
-    const QuantMatrix& W,
-    const __half* x,
-    const __half* residual,
-    __half* y,
-    int M,
-    Workspace& ws,
-#if USE_CUBLASLT
-    const LtPlan* lt_plan,
-#endif
-    cudaStream_t stream) {
-    const int N = W.rows;
-    const int K = W.cols;
-    if (M == 1) {
-        oracle_launch_gemv<InjectBug>(W, x, residual, y, stream);
-        return;
-    }
-
-#if USE_CUBLASLT
-    if (lt_plan != nullptr && lt_plan->valid && ws.dequant_w != nullptr) {
-        size_t total_blks = (size_t)N * (K >> 5);
-        int threads = 256;
-        int blocks  = static_cast<int>((total_blks + threads - 1) / threads);
-        if (W.qtype == QuantType::Q4_0) {
-            oracle_dequant_gemm_q4<InjectBug><<<blocks, threads, 0, stream>>>(
-                static_cast<const uint4*>(W.qs), W.scales, ws.dequant_w, total_blks);
-        } else {
-            oracle_dequant_gemm_q8<InjectBug><<<blocks, threads, 0, stream>>>(
-                static_cast<const uint4*>(W.qs), W.scales, ws.dequant_w, total_blks);
-        }
-        lt_plan->run(ws.lt_handle, ws.dequant_w, x, residual, y, ws.lt_ws, ws.lt_ws_bytes, stream);
-        return;
-    }
-#endif
-
-    // Tiled dp4a GEMM path (n16 and pure-CUDA pp2048 fallback)
-    oracle_launch_gemm<InjectBug>(
-        W, x, ws.x_q8, ws.x_scales, ws.x_sums, residual, y, M, stream);
-}
-
-template <bool InjectBug>
-static void launch_layer(
-    const ModelConfig& cfg,
-    const LayerWeights& lw,
-    Workspace& ws,
-    int batch,
-    int T_step,
-    int max_seq,
-    bool is_prefill,
-    cudaStream_t stream) {
-    const int M = batch * T_step;
-
-    // 1. Pre-attention RMSNorm
-    oracle_rmsnorm<<<M, 256, 0, stream>>>(ws.x, lw.gamma1, ws.h, cfg.d_model, cfg.rms_eps);
-
-    // 2. QKV projection
-    dispatch_linear<InjectBug>(lw.w_qkv, ws.h, nullptr, ws.qkv, M, ws,
-#if USE_CUBLASLT
-        is_prefill ? &ws.plan_qkv : nullptr,
-#endif
-        stream);
-
-    // 3. Split-half NeoX RoPE + KV-cache update
-    dim3 rope_grid(cfg.n_heads + cfg.n_kv_heads, M);
-    dim3 rope_block(cfg.head_dim >> 1);
-    oracle_rope_kv_cache<<<rope_grid, rope_block, 0, stream>>>(
-        ws.qkv, ws.q_buf, lw.k_cache, lw.v_cache,
-        is_prefill ? nullptr : ws.d_pos,
-        batch, T_step, max_seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
-
-    // 4. GQA Attention
-    if (!is_prefill) {
-        oracle_launch_attn_decode(
-            ws.q_buf, lw.k_cache, lw.v_cache, ws.attn_out,
-            ws.attn_split_m, ws.attn_split_l, ws.attn_split_o, ws.d_pos,
-            batch, max_seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, stream);
-    } else {
-        dim3 attn_grid(cfg.n_heads, (T_step + 3) / 4);
-        dim3 attn_block(32, 4);
-        size_t smem = 2 * 16 * cfg.head_dim * sizeof(__half);
-        oracle_attn_prefill<<<attn_grid, attn_block, smem, stream>>>(
-            ws.q_buf, lw.k_cache, lw.v_cache, ws.attn_out,
-            T_step, max_seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
-    }
-
-    // 5. Output projection + fused residual
-    dispatch_linear<InjectBug>(lw.w_o, ws.attn_out, ws.x, ws.x, M, ws,
-#if USE_CUBLASLT
-        is_prefill ? &ws.plan_o : nullptr,
-#endif
-        stream);
-
-    // 6. Post-attention RMSNorm
-    oracle_rmsnorm<<<M, 256, 0, stream>>>(ws.x, lw.gamma2, ws.h, cfg.d_model, cfg.rms_eps);
-
-    // 7. Fused gate + up projection + SwiGLU
-    dispatch_linear<InjectBug>(lw.w_gate_up, ws.h, nullptr, ws.gate_up, M, ws,
-#if USE_CUBLASLT
-        is_prefill ? &ws.plan_gu : nullptr,
-#endif
-        stream);
-
-    int total_ff = M * cfg.d_ff;
-    oracle_swiglu<<<(total_ff + 255) / 256, 256, 0, stream>>>(ws.gate_up, ws.ffn_act, M, cfg.d_ff);
-
-    // 8. Down projection + fused residual
-    dispatch_linear<InjectBug>(lw.w_down, ws.ffn_act, ws.x, ws.x, M, ws,
-#if USE_CUBLASLT
-        is_prefill ? &ws.plan_down : nullptr,
-#endif
-        stream);
-}
-
 static ParityResult run_parity_gate(
     const ModelConfig& cfg,
     QuantType qtype,
     Regime regime,
     int batch,
     bool inject_bug,
-    cudaStream_t stream) {
+    const GraphOptions& gopts,
+    cudaStream_t stream,
+    cudaStream_t aux_stream) {
     const bool is_prefill = (regime == Regime::PP2048);
     const int p_batch   = is_prefill ? 1 : std::min(batch, 4);
     const int p_T       = is_prefill ? 16 : 1;
@@ -501,10 +270,26 @@ static ParityResult run_parity_gate(
     CUDA_CHECK(cudaMemcpyAsync(lw.v_cache, v_h.data(), kv_elems * sizeof(__half), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(ws.d_pos, &p_basepos, sizeof(int), cudaMemcpyHostToDevice, stream));
 
-    if (inject_bug) {
-        launch_layer<true>(cfg, lw, ws, p_batch, p_T, p_max_seq, is_prefill, stream);
+    if (gopts.mode == GraphMode::Explicit) {
+        ExplicitGraphResult pgr = inject_bug
+            ? build_explicit_pass_graph<true>(
+                  cfg, &lw, 1, ws, p_batch, p_T, p_max_seq, p_basepos, 1,
+                  is_prefill, gopts, false, aux_stream)
+            : build_explicit_pass_graph<false>(
+                  cfg, &lw, 1, ws, p_batch, p_T, p_max_seq, p_basepos, 1,
+                  is_prefill, gopts, false, aux_stream);
+        cudaGraphExec_t p_exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&p_exec, pgr.graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(p_exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaGraphExecDestroy(p_exec));
+        CUDA_CHECK(cudaGraphDestroy(pgr.graph));
     } else {
-        launch_layer<false>(cfg, lw, ws, p_batch, p_T, p_max_seq, is_prefill, stream);
+        if (inject_bug) {
+            launch_layer<true>(cfg, lw, ws, p_batch, p_T, p_max_seq, is_prefill, stream);
+        } else {
+            launch_layer<false>(cfg, lw, ws, p_batch, p_T, p_max_seq, is_prefill, stream);
+        }
     }
 
     std::vector<__half> gpu_out(M * d);
@@ -536,6 +321,9 @@ static void print_usage(const char* prog) {
         "  --warmup <N>                             Warmup iterations\n"
         "  --peak-bw-gbs <float>                    Datasheet memory bandwidth (GB/s)\n"
         "  --no-graph                               Disable CUDA Graph capture\n"
+        "  --graph-mode <capture|explicit>          CUDA Graph build mode (default: capture)\n"
+        "  --pdl <0|1>                              Programmatic Dependent Launch (explicit only, default: 0)\n"
+        "  --multistream <0|1>                      Declarative multi-stream DAG forks (explicit only, default: 0)\n"
         "  --sol-memcpy                             Run streaming memory benchmark only\n"
         "  --skip-sol                               Skip startup streaming memory benchmark\n"
         "  --skip-parity                            Skip parity gate (for ncu profiling)\n"
@@ -576,7 +364,22 @@ static CliOpts parse_cli(int argc, char** argv) {
         else if (a == "--warmup")        o.warmup = std::atoi(need_val().c_str());
         else if (a == "--peak-bw-gbs")   o.peak_bw = std::atof(need_val().c_str());
         else if (a == "--no-graph")      o.use_graph = false;
-        else if (a == "--sol-memcpy")    o.sol_only = true;
+        else if (a == "--graph-mode") {
+            std::string gm = need_val();
+            if (gm == "capture")       o.graph_mode = GraphMode::Capture;
+            else if (gm == "explicit") o.graph_mode = GraphMode::Explicit;
+            else { std::fprintf(stderr, "Unsupported --graph-mode %s\n", gm.c_str()); std::exit(1); }
+        } else if (a == "--pdl") {
+            std::string v = need_val();
+            if (v == "0")      o.pdl = false;
+            else if (v == "1") o.pdl = true;
+            else { std::fprintf(stderr, "Unsupported --pdl %s (expected 0 or 1)\n", v.c_str()); std::exit(1); }
+        } else if (a == "--multistream") {
+            std::string v = need_val();
+            if (v == "0")      o.multistream = false;
+            else if (v == "1") o.multistream = true;
+            else { std::fprintf(stderr, "Unsupported --multistream %s (expected 0 or 1)\n", v.c_str()); std::exit(1); }
+        } else if (a == "--sol-memcpy")    o.sol_only = true;
         else if (a == "--skip-sol")      o.skip_sol = true;
         else if (a == "--skip-parity")   o.skip_parity = true;
         else if (a == "--inject-bug")    o.inject_bug = true;
@@ -601,7 +404,15 @@ int main(int argc, char** argv) {
     std::snprintf(arch_str, sizeof(arch_str), "sm_%d%d", prop.major, prop.minor);
 
     cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream, cudaStreamNonBlocking));
+
+    GraphOptions gopts{};
+    gopts.mode        = opts.graph_mode;
+    gopts.pdl_request = opts.pdl;
+    gopts.multistream = opts.multistream;
+    resolve_graph_options(prop, opts.use_graph, gopts);
 
     // 1. Streaming memory ceiling micro-benchmark
     double sol_memcpy_gbs = 0.0;
@@ -611,6 +422,7 @@ int main(int argc, char** argv) {
     if (opts.sol_only) {
         std::printf("METRIC_ARCH:            %s (%s)\n", arch_str, prop.name);
         std::printf("METRIC_SOL_MEMCPY_GBS:  %.2f\n", sol_memcpy_gbs);
+        CUDA_CHECK(cudaStreamDestroy(aux_stream));
         CUDA_CHECK(cudaStreamDestroy(stream));
         return 0;
     }
@@ -632,11 +444,12 @@ int main(int argc, char** argv) {
     ParityResult parity{};
     parity.pass = true;
     if (!opts.skip_parity) {
-        parity = run_parity_gate(cfg, opts.qtype, opts.regime, opts.batch, opts.inject_bug, stream);
+        parity = run_parity_gate(cfg, opts.qtype, opts.regime, opts.batch, opts.inject_bug, gopts, stream, aux_stream);
         if (!parity.pass) {
             std::printf("METRIC_ARCH:            %s (%s)\n", arch_str, prop.name);
             std::printf("METRIC_PARITY:          FAIL (cos=%.6f, max_abs_diff=%.6f, nonfinite=%d)\n",
                         parity.cosine, parity.max_abs_diff, parity.has_nonfinite ? 1 : 0);
+            CUDA_CHECK(cudaStreamDestroy(aux_stream));
             CUDA_CHECK(cudaStreamDestroy(stream));
             return 3;
         }
@@ -789,13 +602,29 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 5. Capture full L-layer pass in a CUDA Graph (unless --no-graph)
-    cudaGraph_t     graph      = nullptr;
-    cudaGraphExec_t graph_exec = nullptr;
+    // 5. Build or capture full L-layer pass in a CUDA Graph (unless --no-graph)
+    cudaGraph_t     graph             = nullptr;
+    cudaGraphExec_t graph_exec        = nullptr;
+    int             kernels_per_layer = estimate_capture_kernels_per_layer(cfg, opts.batch, T_step, is_prefill);
     if (opts.use_graph) {
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        run_full_pass();
-        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        if (gopts.mode == GraphMode::Explicit) {
+            ExplicitGraphResult egr = build_explicit_pass_graph<false>(
+                cfg, layers.data(), cfg.n_layers, ws,
+                opts.batch, T_step, max_seq, opts.ctx, opts.steps,
+                is_prefill, gopts, true, aux_stream);
+            graph             = egr.graph;
+            kernels_per_layer = egr.kernels_per_layer;
+        } else {
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            run_full_pass();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            size_t total_nodes = 0;
+            CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &total_nodes));
+            size_t step_nodes = is_prefill ? 0ULL : 1ULL;
+            if (total_nodes >= step_nodes && cfg.n_layers > 0) {
+                kernels_per_layer = static_cast<int>((total_nodes - step_nodes) / static_cast<size_t>(cfg.n_layers));
+            }
+        }
         CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
     }
 
@@ -879,9 +708,18 @@ int main(int argc, char** argv) {
                     parity.cosine, parity.max_abs_diff);
     }
     std::printf("METRIC_SOL_MEMCPY_GBS:  %.2f\n", sol_memcpy_gbs);
+    const char* graph_mode_str = (gopts.mode == GraphMode::Explicit) ? "explicit" : "capture";
     std::printf("METRIC_REGIME:          %s (batch=%d, ctx=%d, steps=%d, graph=%s)\n",
                 regime_str, opts.batch, is_prefill ? opts.prompt_len : opts.ctx,
                 opts.steps, opts.use_graph ? "on" : "off");
+    std::printf("METRIC_GRAPH_MODE:      %s\n", graph_mode_str);
+    if (!gopts.pdl_active && !gopts.pdl_reason.empty()) {
+        std::printf("METRIC_PDL_ACTIVE:      0 (%s)\n", gopts.pdl_reason.c_str());
+    } else {
+        std::printf("METRIC_PDL_ACTIVE:      %d\n", gopts.pdl_active ? 1 : 0);
+    }
+    std::printf("METRIC_MULTISTREAM_ACTIVE: %d\n", gopts.multistream ? 1 : 0);
+    std::printf("METRIC_KERNELS_PER_LAYER:  %d\n", kernels_per_layer);
     std::printf("METRIC_TOK_S:           %.2f\n", tok_s);
     std::printf("METRIC_MS_PER_TOKEN:    %.4f\n", ms_per_tok);
     std::printf("METRIC_BYTES_PER_TOKEN: %.0f\n", bytes_per_tok);
@@ -907,6 +745,11 @@ int main(int argc, char** argv) {
            << "  \"ctx\": " << (is_prefill ? opts.prompt_len : opts.ctx) << ",\n"
            << "  \"steps\": " << opts.steps << ",\n"
            << "  \"cuda_graph\": " << (opts.use_graph ? "true" : "false") << ",\n"
+           << "  \"graph_mode\": \"" << graph_mode_str << "\",\n"
+           << "  \"pdl_active\": " << (gopts.pdl_active ? 1 : 0) << ",\n"
+           << "  \"pdl_reason\": \"" << gopts.pdl_reason << "\",\n"
+           << "  \"multistream_active\": " << (gopts.multistream ? 1 : 0) << ",\n"
+           << "  \"kernels_per_layer\": " << kernels_per_layer << ",\n"
            << "  \"parity_status\": \"" << (opts.skip_parity ? "SKIPPED" : "PASS") << "\",\n"
            << "  \"parity_cos\": " << parity.cosine << ",\n"
            << "  \"parity_max_abs_diff\": " << parity.max_abs_diff << ",\n"
@@ -936,6 +779,7 @@ int main(int argc, char** argv) {
     }
 #endif
     arena.free_all();
+    CUDA_CHECK(cudaStreamDestroy(aux_stream));
     CUDA_CHECK(cudaStreamDestroy(stream));
     return 0;
 }
